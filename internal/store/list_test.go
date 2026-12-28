@@ -107,6 +107,7 @@ func TestListWhileObjectsComeAndGo(t *testing.T) {
 		mustPut(t, s, name, "x")
 	}
 	var deleted atomic.Int64
+	var failed atomic.Bool
 	var group sync.WaitGroup
 	stop := make(chan struct{})
 	for writer := range 4 {
@@ -117,16 +118,21 @@ func TestListWhileObjectsComeAndGo(t *testing.T) {
 					return
 				default:
 				}
-				if i%10 == 0 { // A permanent object, which may be replaced
-					_, _, _ = s.Put(PutRequest{Name: fmt.Sprintf("%03d", i), Body: strings.NewReader("y")})
-				} else if _, _, err := s.Put(PutRequest{Name: fmt.Sprintf("%03d", i), Body: strings.NewReader("y")}); err == nil {
-					_ = s.Delete(fmt.Sprintf("%03d", i), Condition{})
+				name := fmt.Sprintf("%03d", i)
+				_, _, err := s.Put(PutRequest{Name: name, Body: strings.NewReader("y")})
+				if err == nil && i%10 != 0 { // Not one of the permanent objects
+					err = s.Delete(name, Condition{})
 					deleted.Add(1)
+				}
+				if err != nil {
+					t.Errorf("failed to change %s: %v", name, err)
+					failed.Store(true)
+					return
 				}
 			}
 		})
 	}
-	for deleted.Load() < 300 { // Listing alone is so fast that it would meet no change
+	for deleted.Load() < 300 && !failed.Load() { // Listing alone is so fast that it would meet no change
 		var got []string
 		for _, name := range listAll(t, s, "", 3) {
 			if strings.HasSuffix(name, "0") {
