@@ -52,9 +52,10 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (err
 	}
 	logger.Printf("listening on %s", listener.Addr())
 
-	stopTasks := startTasks(ctx, every(config.checkInterval, func(ctx context.Context) {
-		logCheck(ctx, objects.Check, logger)
-	}))
+	stopTasks := startTasks(ctx,
+		every(config.checkInterval, func(ctx context.Context) { logCheck(ctx, objects.Check, logger) }),
+		every(config.sweepInterval, func(ctx context.Context) { logSweep(ctx, objects.Sweep, logger) }),
+	)
 	defer stopTasks() // Before the store is closed
 
 	handler := server.New(objects, server.Config{

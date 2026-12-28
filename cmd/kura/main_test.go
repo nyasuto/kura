@@ -145,6 +145,33 @@ func TestServeAnswersAndStops(t *testing.T) {
 	waitForExit(t, exit, exitOK)
 }
 
+func TestServeSweeps(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	data := t.TempDir()
+	addr, exit := startServer(t, ctx, data, "-sweep-interval", "10ms")
+	for _, content := range []string{"old", "new"} {
+		send(t, http.MethodPut, addr, content)
+	}
+	for deadline := time.Now().Add(testTimeout); ; time.Sleep(time.Millisecond) {
+		blobs, err := filepath.Glob(filepath.Join(data, "blobs", "*", "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(blobs) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still there: %q", blobs)
+		}
+	}
+	if got := send(t, http.MethodGet, addr, ""); got != http.StatusOK {
+		t.Errorf("the object is gone: status %d", got)
+	}
+	stop()
+	waitForExit(t, exit, exitOK)
+}
+
 func TestServeEndsWhenTheDiskFails(t *testing.T) {
 	data := t.TempDir()
 	addr, exit := startServer(t, t.Context(), data, "-check-interval", "1ms")

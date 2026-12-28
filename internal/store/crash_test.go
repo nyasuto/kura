@@ -12,7 +12,10 @@ import (
 	"testing"
 )
 
-const gone = "(no object)" // As a content: there is no object
+const (
+	gone  = "(no object)" // As a content: there is no object
+	sweep = "(sweep)"     // As a name: remove unused contents
+)
 
 type change struct {
 	name    string
@@ -20,15 +23,18 @@ type change struct {
 }
 
 // changes covers a new object, a replaced one, a deleted one, one that comes back
-// and two that share their content.
+// two that share their content, and one whose content was swept before.
 var changes = []change{
 	{"a", "first"},
 	{"b", "other"},
 	{"a", "second"},
+	{sweep, ""},
 	{"c", "second"},
 	{"b", gone},
 	{"b", "third"},
 	{"a", gone},
+	{sweep, ""},
+	{"b", "other"},
 }
 
 // state is what may be found under each name. Two contents mean that a change was
@@ -42,6 +48,12 @@ func apply(t *testing.T, s *Store, changes []change) state {
 	expected := state{"a": {gone}, "b": {gone}, "c": {gone}}
 	for _, change := range changes {
 		var err error
+		if change.name == sweep {
+			if _, err := s.Sweep(t.Context()); errors.Is(err, ErrFailed) || errors.Is(err, errCrashed) {
+				return expected
+			}
+			continue
+		}
 		if change.content == gone {
 			err = s.Delete(change.name, Condition{})
 		} else {
@@ -112,7 +124,14 @@ func checkPowerCuts(t *testing.T, d *crashDisk, expected state) {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
-		checkState(t, s, expected)
+		found := checkState(t, s, expected)
+		if _, err := s.Sweep(t.Context()); err != nil { // Must not remove what is left of the changes
+			t.Error(err)
+		}
+		checkState(t, s, found)
+		if report, problems := check(t, s.Check); report.Unused != 0 || problems != "" {
+			t.Errorf("after sweeping: got %+v with problems %q", report, problems)
+		}
 		_ = s.Close()
 		if t.Failed() {
 			t.Fatal(name)

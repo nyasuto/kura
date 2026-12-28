@@ -21,7 +21,8 @@ var errCrashed = errors.New("the process has ended")
 // the file was synced, and changes to a folder may or may not survive until the
 // folder is synced. But it does not try that only some of the unsynced changes to
 // one folder survive. That matters if more than one change is made before a sync,
-// which only happens during initialization.
+// which only happens during initialization, and when contents are removed, which do
+// not depend on each other.
 type crashDisk struct {
 	real osDisk
 	root string
