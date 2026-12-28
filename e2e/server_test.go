@@ -140,6 +140,9 @@ func (s *server) stop(signal syscall.Signal) error {
 	s.mu.Lock()
 	s.interrupted = s.runs
 	s.mu.Unlock()
+	if s.command == nil || s.command.Process == nil { // It has never started
+		return nil
+	}
 	if err := s.command.Process.Signal(signal); err != nil {
 		return err
 	}
@@ -173,6 +176,7 @@ func (s *server) noAnswer(run int) {
 	defer s.mu.Unlock()
 	if s.interrupted < run {
 		s.fail("there was no answer although the server was running")
+		return // Nobody starts another run after a failure
 	}
 	for s.runs <= run && !s.gaveUp {
 		s.changed.Wait()

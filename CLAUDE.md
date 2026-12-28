@@ -7,7 +7,7 @@
 
 ```bash
 make build      # bin/kura をビルド
-make test       # 全テスト(-race)
+make test       # 全テスト(-race)。直接 go test を使うなら -count=1 を付ける(e2e は本体の変更に気づかない)
 make pr-ready   # 整形、lint、ビルド、テスト。CI の Quality と同じもの
 make soak       # 強制終了を 1,000 回続ける通し試験。保存、掃除、起動を変えたら回す
 make vulncheck  # 依存と標準ライブラリの脆弱性。CI は PR と週 1 回に動かす

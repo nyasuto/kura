@@ -121,8 +121,8 @@ func soak(t *testing.T, binary string, quiet bool, seed uint64, kills int) (*sta
 	defer func() {
 		_ = server.stop(syscall.SIGKILL) // Does nothing after a regular end
 		_ = server.logFile.Close()
-		if len(failures.list()) > 0 && !quiet {
-			t.Logf("the data and the log are left in %s", dir)
+		if (t.Failed() || len(failures.list()) > 0) && !quiet {
+			t.Logf("the data and the log are left in %s; the log ends with\n%s", dir, tail(server.logFile.Name(), 20))
 		} else if err := os.RemoveAll(dir); err != nil {
 			t.Error(err)
 		}
@@ -174,6 +174,15 @@ func soak(t *testing.T, binary string, quiet bool, seed uint64, kills int) (*sta
 		failures.add("%v", err)
 	}
 	return stats, failures.list()
+}
+
+func tail(path string, lines int) string {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return err.Error()
+	}
+	all := strings.SplitAfter(string(content), "\n")
+	return strings.Join(all[max(0, len(all)-lines-1):], "")
 }
 
 // interrupt kills the server and starts it again, until that has happened often

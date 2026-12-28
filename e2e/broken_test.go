@@ -4,29 +4,37 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
 
+// lostChange matches what clients notice if a change that they know of is gone. The
+// content of the older record that is there instead may have been swept.
+const lostChange = "after version|have replaced|can only be one of|but it was|is gone after|object is damaged"
+
 // brokenVersions are mistakes that the clients of the soak must notice, without
 // help from the checks of the program. Each replaces a part of
 // one source file. If that part has changed, find the new place for the same
-// mistake.
+// mistake. The first failure must match want, which is not the case if the version
+// is broken in another way.
 var brokenVersions = []struct {
-	name, file, old, new string
+	name, file, old, new, want string
 }{
 	{
-		"confirms before the record is stored", "store.go",
+		"confirms before the record is stored", "store/store.go",
 		"	if err := s.publish(temp, s.layout.record(next.Name)); err != nil {\n		return Record{}, err\n	}\n",
 		"	go func() {\n		time.Sleep(10 * time.Millisecond)\n		_ = s.publish(temp, s.layout.record(next.Name))\n	}()\n",
+		lostChange,
 	},
 	{
-		"shows a change before it is stored", "store.go",
+		"shows a change before it is stored", "store/store.go",
 		"	temp, err := writeTemp(s.disk, s.layout.tmp(), data)\n",
 		"	s.mu.Lock()\n	s.index.set(next)\n	s.mu.Unlock()\n	time.Sleep(10 * time.Millisecond)\n	temp, err := writeTemp(s.disk, s.layout.tmp(), data)\n",
+		lostChange,
 	},
 	{
-		"stores the record before the content", "store.go",
+		"stores the record before the content", "store/store.go",
 		`	if err := s.publish(content.path, s.layout.blob(content.hash)); err != nil {
 		return Record{}, false, err
 	}
@@ -40,18 +48,28 @@ var brokenVersions = []struct {
 	}
 	return record, current.Deleted, s.publish(content.path, s.layout.blob(content.hash))
 `,
+		"object is damaged",
 	},
 	{
-		"does not check the condition again", "store.go",
+		"does not check the condition again", "store/store.go",
 		"current, err := s.expect(request.Name, request.Condition)", "current, err := s.expect(request.Name, Condition{})",
+		"have replaced|can only be one of|found in the history",
 	},
 	{
-		"stores what came before the connection broke", "store.go",
+		"stores what came before the connection broke", "store/store.go",
 		"	if source.err != nil {\n", "	if source.err != nil {\n		err = nil\n	}\n	if false {\n",
+		"nobody has stored|but it was|can only be one of|although",
 	},
 	{
-		"sweeps while a change is under way", "sweep.go",
+		"sweeps while a change is under way", "store/sweep.go",
 		"	s.commit.Lock()\n	defer s.commit.Unlock()\n", "",
+		"object is damaged",
+	},
+	{
+		"drops some answers", "server/object.go",
+		"	setRecordHeaders(w, record)\n	if created {\n",
+		"	if record.Version%5 == 0 {\n		panic(http.ErrAbortHandler)\n	}\n	setRecordHeaders(w, record)\n	if created {\n",
+		"no answer although the server was running",
 	},
 }
 
@@ -59,7 +77,7 @@ func TestSoakNoticesBrokenVersions(t *testing.T) {
 	for _, broken := range brokenVersions {
 		t.Run(broken.name, func(t *testing.T) {
 			t.Parallel()
-			path, err := filepath.Abs(filepath.Join("../internal/store", broken.file))
+			path, err := filepath.Abs(filepath.Join("../internal", broken.file))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -71,7 +89,7 @@ func TestSoakNoticesBrokenVersions(t *testing.T) {
 				t.Fatalf("%s has %d places for the mistake, want 1", broken.file, count)
 			}
 			dir := t.TempDir()
-			replacement := filepath.Join(dir, broken.file)
+			replacement := filepath.Join(dir, filepath.Base(broken.file))
 			overlay, err := json.Marshal(map[string]any{"Replace": map[string]string{path: replacement}})
 			if err != nil {
 				t.Fatal(err)
@@ -87,14 +105,13 @@ func TestSoakNoticesBrokenVersions(t *testing.T) {
 
 			stats, failures := soak(t, build(t, "-overlay", filepath.Join(dir, "overlay.json")), true, seed(t), 200)
 			t.Log(stats)
-			switch {
-			case len(failures) == 0:
-				t.Error("the soak has noticed nothing")
-			case strings.Contains(failures[0], "the server"): // Did not start, answer or end properly
-				t.Errorf("the version is broken in another way than intended: %s", failures[0])
-			default:
-				t.Log(failures[0])
+			if len(failures) == 0 {
+				t.Fatal("the soak has noticed nothing")
 			}
+			if !regexp.MustCompile(broken.want).MatchString(failures[0]) {
+				t.Errorf("the version is broken in another way than intended: %s", failures[0])
+			}
+			t.Log(failures[0])
 		})
 	}
 }
