@@ -43,7 +43,7 @@ func methodNotAllowed(w http.ResponseWriter, allowed string) error {
 }
 
 func (s *server) getObject(w http.ResponseWriter, r *http.Request, name string) {
-	object, err := s.store.Get(name)
+	object, err := s.store.Get(r.Context(), name)
 	if err != nil {
 		s.answerError(w, r, err)
 		return
@@ -66,7 +66,9 @@ func (s *server) getObject(w http.ResponseWriter, r *http.Request, name string) 
 	http.ServeContent(w, r, "", time.Time{}, object.Content)
 
 	if err := object.Content.Err(); err != nil {
-		s.config.Logger.Printf("%s %q: %v", r.Method, r.URL.Path, err)
+		if errors.Is(err, store.ErrDamaged) { // Otherwise the client is gone
+			s.config.Logger.Printf("%s %q: %v", r.Method, r.URL.Path, err)
+		}
 		// The status may be on its way already. Closing the connection before the
 		// announced length is the only way left to tell the client
 		panic(http.ErrAbortHandler)

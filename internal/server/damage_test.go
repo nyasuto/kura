@@ -3,10 +3,12 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -237,4 +239,20 @@ http {
 	transport := &http.Transport{DialContext: dial}
 	t.Cleanup(transport.CloseIdleConnections)
 	return transport
+}
+
+func TestReadingEndsWhenTheClientIsGone(t *testing.T) {
+	s := newTestServer(t, 1000)
+	s.put("a", "first").expect(t, "put", http.StatusCreated)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	request := httptest.NewRequestWithContext(ctx, http.MethodGet, objectsPath+"a", nil)
+	request.Header.Set("Authorization", "Bearer "+testKey)
+	response := httptest.NewRecorder()
+	defer func() {
+		if err, _ := recover().(error); !errors.Is(err, http.ErrAbortHandler) || response.Body.Len() > 0 || s.logged.String() != "" {
+			t.Errorf("got %q, logged %q", response.Body, s.logged)
+		}
+	}()
+	s.Config.Handler.ServeHTTP(response, request)
 }

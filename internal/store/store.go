@@ -5,6 +5,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -230,7 +231,7 @@ type Object struct {
 
 // Get opens an object for reading. Changes to the object do not affect the
 // returned one.
-func (s *Store) Get(name string) (*Object, error) {
+func (s *Store) Get(ctx context.Context, name string) (*Object, error) {
 	if err := ValidateName(name); err != nil {
 		return nil, err
 	}
@@ -241,7 +242,7 @@ func (s *Store) Get(name string) (*Object, error) {
 	if record.Deleted {
 		return nil, ErrNotFound
 	}
-	content, err := openContent(s.layout, record, func(file *os.File, err error) { s.noteDamage(record.Hash, file, err) })
+	content, err := openContent(ctx, s.layout, record, func(file *os.File, err error) { s.noteDamage(record.Hash, file, err) })
 	if err != nil {
 		return nil, err
 	}
