@@ -53,9 +53,6 @@ func parseServeConfig(args []string, help io.Writer) (serveConfig, error) {
 		return serveConfig{}, usageError{fmt.Errorf("invalid -addr: %w", err)}
 	}
 
-	if err := checkDataDir(config.dataDir); err != nil {
-		return serveConfig{}, err
-	}
 	key, err := readKey(*keyFile)
 	if err != nil {
 		return serveConfig{}, err
@@ -72,7 +69,7 @@ func parseCheckConfig(args []string, help io.Writer) (dataDir string, err error)
 	if err := parseFlags(flags, args, help); err != nil {
 		return "", err
 	}
-	return dataDir, checkDataDir(dataDir)
+	return dataDir, nil
 }
 
 func newFlagSet(command string) *flag.FlagSet {
@@ -100,22 +97,6 @@ func parseFlags(flags *flag.FlagSet, args []string, help io.Writer) error {
 		return usageError{fmt.Errorf("unexpected argument: %s", flags.Arg(0))}
 	case flags.Lookup("data").Value.String() == "":
 		return usageError{errors.New("-data is required")}
-	}
-	return nil
-}
-
-// checkDataDir refuses a missing directory instead of creating it, so that a
-// mistyped path is not taken for a new, empty store.
-func checkDataDir(dir string) error {
-	info, err := os.Stat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("data directory does not exist: %s (create it first if this is a new store)", dir)
-	}
-	if err != nil {
-		return fmt.Errorf("failed to check data directory: %w", err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("data directory is not a directory: %s", dir)
 	}
 	return nil
 }
