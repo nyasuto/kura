@@ -1,7 +1,7 @@
 # kura の設計
 
 大きな中身を名前で出し入れし、いずれ 3 台で複製し合うオブジェクトストレージ。
-この文書は、最初の版(1 台)の仕様と、複製へ進む道筋を決める。まだ実装はない。
+この文書は、最初の版(1 台)の仕様と、複製へ進む道筋を決める。実装の進み具合は [Issues](https://github.com/nyasuto/kura/issues) にある。
 
 最初の利用者は「町」。自作ソフトだけで動く架空の町を、外とつながらないコンテナ群の中に作ってある。
 住人が買い物や読書をし、店は [moz](https://github.com/nyasuto/moz)、図書館は [sql](https://github.com/nyasuto/sql)、新聞社は [pit](https://github.com/nyasuto/pit) に記録を残す。
