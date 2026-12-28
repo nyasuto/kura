@@ -20,7 +20,6 @@ type answer struct {
 	body    []byte
 
 	refused bool // The server did not even get the request
-	run     int  // The run of the server that got the request
 }
 
 // connection sends the requests of one client.
@@ -35,7 +34,8 @@ func newConnection(server *server, key string) connection {
 }
 
 // send sends a request to the current run of the server. Conditions are pairs of a
-// header and its value.
+// header and its value. If there is no answer, it returns once the next run has
+// started, so that the request can have no effect any more.
 func (c connection) send(method, path string, body io.Reader, conditions ...string) answer {
 	addr, run := c.server.address()
 	request, err := http.NewRequest(method, "http://"+addr+path, body)
@@ -48,14 +48,20 @@ func (c connection) send(method, path string, body io.Reader, conditions ...stri
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
-		return answer{refused: errors.Is(err, syscall.ECONNREFUSED), run: run}
+		c.server.noAnswer(run)
+		return answer{refused: errors.Is(err, syscall.ECONNREFUSED)}
 	}
 	defer func() { _ = response.Body.Close() }()
 	content, err := io.ReadAll(response.Body)
 	if err != nil {
-		return answer{run: run}
+		c.server.noAnswer(run)
+		return answer{}
 	}
-	result := answer{status: response.StatusCode, etag: response.Header.Get("ETag"), body: content, run: run}
+	if response.StatusCode == http.StatusUnauthorized && c.server.wasInterrupted(run) {
+		c.server.noAnswer(run) // The server of another test has got the port
+		return answer{refused: true}
+	}
+	result := answer{status: response.StatusCode, etag: response.Header.Get("ETag"), body: content}
 	_, _ = fmt.Sscan(response.Header.Get("Kura-Version"), &result.version) // Not every answer has one
 	return result
 }

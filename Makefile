@@ -15,8 +15,9 @@ fmt-check: ## Fail if the code is not formatted
 lint: ## Run the linters (golangci-lint 2.x)
 	golangci-lint run ./...
 
+# Not cached: Go does not know that the tests in e2e depend on the whole program
 test: ## Run all tests with the race detector
-	go test -race ./...
+	go test -race -count=1 ./...
 
 soak: ## Kill the server 1000 times under load (about 5 minutes; KILLS=n for another number)
 	go test ./e2e -run Survive -count=1 -v -timeout 2h -kills $(or $(KILLS),1000)

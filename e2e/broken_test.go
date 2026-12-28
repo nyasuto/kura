@@ -21,6 +21,11 @@ var brokenVersions = []struct {
 		"	go func() {\n		time.Sleep(10 * time.Millisecond)\n		_ = s.publish(temp, s.layout.record(next.Name))\n	}()\n",
 	},
 	{
+		"shows a change before it is stored", "store.go",
+		"	temp, err := writeTemp(s.disk, s.layout.tmp(), data)\n",
+		"	s.mu.Lock()\n	s.index.set(next)\n	s.mu.Unlock()\n	time.Sleep(10 * time.Millisecond)\n	temp, err := writeTemp(s.disk, s.layout.tmp(), data)\n",
+	},
+	{
 		"stores the record before the content", "store.go",
 		`	if err := s.publish(content.path, s.layout.blob(content.hash)); err != nil {
 		return Record{}, false, err
@@ -80,11 +85,14 @@ func TestSoakNoticesBrokenVersions(t *testing.T) {
 				}
 			}
 
-			stats, failures := soak(t, build(t, "-overlay", filepath.Join(dir, "overlay.json")), true, seed(t), 100)
+			stats, failures := soak(t, build(t, "-overlay", filepath.Join(dir, "overlay.json")), true, seed(t), 200)
 			t.Log(stats)
-			if len(failures) == 0 {
+			switch {
+			case len(failures) == 0:
 				t.Error("the soak has noticed nothing")
-			} else {
+			case strings.Contains(failures[0], "the server"): // Did not start, answer or end properly
+				t.Errorf("the version is broken in another way than intended: %s", failures[0])
+			default:
 				t.Log(failures[0])
 			}
 		})

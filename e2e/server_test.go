@@ -27,20 +27,27 @@ type server struct {
 	fail                     func(format string, args ...any)
 
 	command *exec.Cmd
+	logFile *os.File
 	logRead chan struct{} // Closed when the log of the command has ended
 
-	mu      sync.Mutex
-	addr    string
-	started *sync.Cond // Signals a new addr
-	runs    int        // Number of starts so far
-	swept   int
-	checks  int
+	mu          sync.Mutex
+	addr        string
+	runs        int        // Number of starts so far
+	interrupted int        // The last run that got a signal
+	gaveUp      bool       // There will be no more runs
+	changed     *sync.Cond // Signals a change of the above
+	swept       int
+	checks      int
 }
 
 func newServer(binary, dir, key string, fail func(string, ...any)) (*server, error) {
 	s := &server{binary: binary, dataDir: filepath.Join(dir, "data"), keyFile: filepath.Join(dir, "key"), fail: fail}
-	s.started = sync.NewCond(&s.mu)
+	s.changed = sync.NewCond(&s.mu)
 	if err := os.Mkdir(s.dataDir, 0o700); err != nil {
+		return nil, err
+	}
+	var err error
+	if s.logFile, err = os.Create(filepath.Join(dir, "log")); err != nil {
 		return nil, err
 	}
 	return s, os.WriteFile(s.keyFile, []byte(key), 0o600)
@@ -48,6 +55,38 @@ func newServer(binary, dir, key string, fail func(string, ...any)) (*server, err
 
 // start returns when the server accepts requests.
 func (s *server) start() error {
+	listening, err := s.launch()
+	if err != nil {
+		return err
+	}
+	select {
+	case addr := <-listening:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.addr = addr
+		s.runs++
+		s.changed.Broadcast()
+		return nil
+	case <-s.logRead:
+		return fmt.Errorf("the server ended at once: %w", s.command.Wait())
+	case <-time.After(patience):
+		return errors.New("the server does not start")
+	}
+}
+
+// startAndKill kills the server while it starts, or soon after. No client gets to
+// know its address.
+func (s *server) startAndKill(after time.Duration) error {
+	if _, err := s.launch(); err != nil {
+		return err
+	}
+	time.Sleep(after)
+	return s.stop(syscall.SIGKILL)
+}
+
+// launch starts the process. The channel gets the address as soon as the server
+// listens.
+func (s *server) launch() (listening <-chan string, err error) {
 	// The intervals are short, so that sweeps and checks meet many changes
 	checkInterval := "50ms"
 	if s.quiet {
@@ -57,28 +96,15 @@ func (s *server) start() error {
 		"-sweep-interval", "3ms", "-check-interval", checkInterval)
 	log, err := s.command.StderrPipe()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.command.Start(); err != nil {
-		return err
+		return nil, err
 	}
 	s.logRead = make(chan struct{})
-	listening := make(chan string, 1)
-	go s.readLog(log, listening)
-
-	select {
-	case addr := <-listening:
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.addr = addr
-		s.runs++
-		s.started.Broadcast()
-		return nil
-	case <-s.logRead:
-		return fmt.Errorf("the server ended at once: %w", s.command.Wait())
-	case <-time.After(patience):
-		return errors.New("the server does not start")
-	}
+	addr := make(chan string, 1)
+	go s.readLog(log, addr)
+	return addr, nil
 }
 
 var (
@@ -90,6 +116,7 @@ func (s *server) readLog(log io.Reader, listening chan<- string) {
 	defer close(s.logRead)
 	for lines := bufio.NewScanner(log); lines.Scan(); {
 		line := lines.Text()
+		_, _ = fmt.Fprintln(s.logFile, line) // Only for people
 		if _, addr, ok := strings.Cut(line, "listening on "); ok {
 			listening <- addr
 		}
@@ -110,6 +137,9 @@ func (s *server) readLog(log io.Reader, listening chan<- string) {
 
 // stop sends the signal and waits for the end of the process.
 func (s *server) stop(signal syscall.Signal) error {
+	s.mu.Lock()
+	s.interrupted = s.runs
+	s.mu.Unlock()
 	if err := s.command.Process.Signal(signal); err != nil {
 		return err
 	}
@@ -128,21 +158,31 @@ func (s *server) address() (addr string, run int) {
 	return s.addr, s.runs
 }
 
-// waitAfter returns when a later run than the given one has started. Nothing that
-// was sent to earlier ones can have an effect any more.
-func (s *server) waitAfter(run int) bool {
-	timeout := time.AfterFunc(patience, s.started.Broadcast)
-	defer timeout.Stop()
-	begin := time.Now()
+// giveUp tells the clients that the server will not start again.
+func (s *server) giveUp() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for s.runs <= run {
-		if time.Since(begin) >= patience {
-			return false
-		}
-		s.started.Wait()
+	s.gaveUp = true
+	s.changed.Broadcast()
+}
+
+// noAnswer is called by a client that got no answer from a run of the server. It
+// returns when that run is over, so that the request can have no effect any more.
+func (s *server) noAnswer(run int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.interrupted < run {
+		s.fail("there was no answer although the server was running")
 	}
-	return true
+	for s.runs <= run && !s.gaveUp {
+		s.changed.Wait()
+	}
+}
+
+func (s *server) wasInterrupted(run int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.interrupted >= run
 }
 
 // check runs "kura check", for which the server must have stopped.

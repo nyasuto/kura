@@ -202,9 +202,6 @@ func (c *ownClient) lost(o *ownObject, content int, got answer) {
 		o.pending, o.unknown = content, true
 	}
 	c.stats.unanswered.Add(1)
-	if !c.server.waitAfter(got.run) {
-		c.fail("%s: no answer from a server that is running", o.name)
-	}
 }
 
 func (c *ownClient) unexpected(o *ownObject, when string, got answer) {

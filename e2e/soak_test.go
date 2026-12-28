@@ -14,6 +14,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -33,6 +34,7 @@ var (
 // stats counts what makes a soak meaningful.
 type stats struct {
 	kills, stops        int
+	early               int          // Kills while the server started
 	confirmed           atomic.Int64 // Changes with an answer
 	unanswered          atomic.Int64 // Changes without one
 	happened, forgotten atomic.Int64 // What the clients found out later about unanswered changes of their own objects
@@ -56,6 +58,7 @@ func (s *stats) weakness(kills int) string {
 		got, want int
 	}{
 		{"kills", s.kills, kills},
+		{"kills while starting", s.early, kills / 5},
 		{"unanswered changes", int(s.unanswered.Load()), kills},
 		{"unanswered changes that happened", int(s.happened.Load()), 2},
 		{"unanswered changes that did not happen", int(s.forgotten.Load()), 2},
@@ -72,8 +75,8 @@ func (s *stats) weakness(kills int) string {
 }
 
 func (s *stats) String() string {
-	return fmt.Sprintf("%d kills, %d stops, %d confirmed and %d unanswered changes (%d happened, %d did not), %d conflicts, %d swept contents, %d checks",
-		s.kills, s.stops, s.confirmed.Load(), s.unanswered.Load(), s.happened.Load(), s.forgotten.Load(), s.conflicts.Load(), s.swept, s.checks)
+	return fmt.Sprintf("%d kills, %d while starting, %d stops, %d confirmed and %d unanswered changes (%d happened, %d did not), %d conflicts, %d swept contents, %d checks",
+		s.kills, s.early, s.stops, s.confirmed.Load(), s.unanswered.Load(), s.happened.Load(), s.forgotten.Load(), s.conflicts.Load(), s.swept, s.checks)
 }
 
 // failures collects what is wrong. The first one ends a soak.
@@ -107,15 +110,27 @@ func soak(t *testing.T, binary string, quiet bool, seed uint64, kills int) (*sta
 	stats := &stats{}
 	failures := &failures{first: make(chan struct{})}
 	key := fmt.Sprintf("key-%x", random(0).Uint64()) // Another server on the same port must not accept it
-	server, err := newServer(binary, t.TempDir(), key, failures.add)
+	dir, err := os.MkdirTemp("", "kura-soak-")
 	if err != nil {
 		t.Fatal(err)
 	}
+	server, err := newServer(binary, dir, key, failures.add)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = server.stop(syscall.SIGKILL) // Does nothing after a regular end
+		_ = server.logFile.Close()
+		if len(failures.list()) > 0 && !quiet {
+			t.Logf("the data and the log are left in %s", dir)
+		} else if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	}()
 	server.quiet = quiet
 	if err := server.start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = server.stop(syscall.SIGKILL) }() // Does nothing after a regular end
 	// Without any record, the server would complain that it cannot sweep
 	if got := newConnection(server, key).put("first", nil); got.status != http.StatusCreated {
 		t.Fatalf("the first change got status %d", got.status)
@@ -127,17 +142,17 @@ func soak(t *testing.T, binary string, quiet bool, seed uint64, kills int) (*sta
 	var shared []*sharedClient
 	sharedObjects := newSharedObjects()
 	var running sync.WaitGroup
-	start := func(step func()) {
+	start := func(step func(context.Context)) {
 		running.Go(func() {
 			for ctx.Err() == nil {
-				step()
+				step(ctx)
 			}
 		})
 	}
 	for i := range 4 {
 		client := newOwnClient(newConnection(server, key), i, random(uint64(100+i)), stats, failures.add)
 		own = append(own, client)
-		start(client.step)
+		start(func(context.Context) { client.step() })
 	}
 	for i := range 3 {
 		client := newSharedClient(newConnection(server, key), i, random(uint64(200+i)), sharedObjects, stats, failures.add)
@@ -147,7 +162,7 @@ func soak(t *testing.T, binary string, quiet bool, seed uint64, kills int) (*sta
 
 	interrupt(server, random(1), stats, kills, failures)
 	stop()
-	running.Wait() // The server is running, so that all requests get their answer
+	running.Wait() // The server is running or was given up, so that no client waits
 	if len(failures.list()) > 0 {
 		return stats, failures.list()
 	}
@@ -162,7 +177,7 @@ func soak(t *testing.T, binary string, quiet bool, seed uint64, kills int) (*sta
 }
 
 // interrupt kills the server and starts it again, until that has happened often
-// enough. The server is running when it returns.
+// enough. The server is running when it returns, unless it does not start any more.
 func interrupt(server *server, random *rand.Rand, stats *stats, kills int, failures *failures) {
 	timeout := time.After(patience + time.Duration(kills)*2*time.Second)
 	for round := 1; stats.weakness(kills) != ""; round++ {
@@ -188,8 +203,15 @@ func interrupt(server *server, random *rand.Rand, stats *stats, kills int, failu
 				failures.add("%v", err)
 			}
 		}
+		if round%3 == 0 { // A start takes some ten milliseconds, or longer on a slow disk
+			stats.early++
+			if err := server.startAndKill(time.Duration(random.IntN(60)) * time.Millisecond); err != nil {
+				failures.add("%v", err)
+			}
+		}
 		if err := server.start(); err != nil {
 			failures.add("%v", err)
+			server.giveUp()
 			return
 		}
 		server.mu.Lock()
@@ -272,9 +294,31 @@ func TestConfirmedChangesSurviveKills(t *testing.T) {
 	}
 }
 
+func TestSoakEndsIfTheServerDoesNotStart(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+echo >> %[1]s/starts
+[ $(wc -l < %[1]s/starts) -gt 3 ] && exit 1
+exec %[2]s "$@"
+`, dir, build(t))
+	binary := filepath.Join(dir, "kura")
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	begin := time.Now()
+	_, failures := soak(t, binary, true, seed(t), *killsFlag)
+	if len(failures) == 0 || !strings.Contains(failures[0], "the server ended at once") {
+		t.Errorf("got %q", failures)
+	}
+	if passed := time.Since(begin); passed > patience/2 {
+		t.Errorf("it took %v", passed)
+	}
+}
+
 func TestSoakWithoutInterruptionsIsTooWeak(t *testing.T) {
 	enough := func() *stats {
-		s := &stats{kills: 15, swept: 15, checks: 15}
+		s := &stats{kills: 15, early: 3, swept: 15, checks: 15}
 		s.confirmed.Store(150)
 		s.unanswered.Store(15)
 		s.happened.Store(2)
@@ -287,6 +331,7 @@ func TestSoakWithoutInterruptionsIsTooWeak(t *testing.T) {
 	}
 	for name, reduce := range map[string]func(*stats){
 		"kills":                       func(s *stats) { s.kills-- },
+		"kills while starting":        func(s *stats) { s.early-- },
 		"unanswered changes":          func(s *stats) { s.unanswered.Add(-1) },
 		"changes that happened":       func(s *stats) { s.happened.Add(-1) },
 		"changes that did not happen": func(s *stats) { s.forgotten.Add(-1) },

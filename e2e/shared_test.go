@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -64,6 +65,7 @@ type sharedClient struct {
 	random  *rand.Rand
 	objects *sharedObjects
 	seen    map[string][]string // For each object the contents that were there, in this order
+	version map[string]int      // The latest one of each object that the client has seen
 	stats   *stats
 	fail    func(format string, args ...any)
 }
@@ -73,14 +75,15 @@ func newSharedClient(
 ) *sharedClient {
 	return &sharedClient{
 		connection: c, number: number, random: random, objects: objects,
-		seen: make(map[string][]string), stats: stats, fail: fail,
+		seen: make(map[string][]string), version: make(map[string]int), stats: stats, fail: fail,
 	}
 }
 
-func (c *sharedClient) step() {
+// step makes a change, and repeats it until there is an answer or ctx is done.
+func (c *sharedClient) step(ctx context.Context) {
 	object := c.objects.names[c.random.IntN(len(c.objects.names))]
 	previous, etag, ok := c.read(object)
-	if !ok {
+	if !ok || c.random.IntN(3) > 0 { // Often only watch what the others do
 		return
 	}
 	condition := []string{"If-None-Match", "*"}
@@ -92,18 +95,15 @@ func (c *sharedClient) step() {
 	content := fmt.Appendf(nil, "%s\n%s\n%s", name, previous, strings.Repeat("x", c.random.IntN(50_000)))
 	c.objects.set(name, write{object, previous, unknown}, c.fail)
 
-	for lost := false; ; {
+	for lost := false; ctx.Err() == nil; {
 		got := c.put(object, content, condition...)
+		c.noteVersion(object, got)
 		switch {
 		case got.refused:
-			continue // The server is down
+			continue
 		case got.status == 0:
 			lost = true
 			c.stats.unanswered.Add(1)
-			if !c.server.waitAfter(got.run) {
-				c.fail("%s: no answer from a server that is running", object)
-				return
-			}
 			continue // The same request tells what has happened
 		case got.status == http.StatusOK, got.status == http.StatusCreated,
 			got.status == http.StatusPreconditionFailed && lost && got.etag == etagOf(content): // An earlier try did it
@@ -125,10 +125,20 @@ func (c *sharedClient) step() {
 	}
 }
 
+// noteVersion looks at the version that every answer about an object has. Going
+// back means that something was visible before it was stored for good.
+func (c *sharedClient) noteVersion(object string, got answer) {
+	if got.version != 0 && got.version < c.version[object] {
+		c.fail("%s: version %d came after version %d", object, got.version, c.version[object])
+	}
+	c.version[object] = max(c.version[object], got.version)
+}
+
 // read returns the name of the content in the object, which is empty if there is
 // none.
 func (c *sharedClient) read(object string) (content, etag string, ok bool) {
 	got := c.get(object)
+	c.noteVersion(object, got)
 	switch got.status {
 	case 0:
 		return "", "", false
