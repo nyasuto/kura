@@ -63,8 +63,6 @@ func TestParseServeConfigRefuses(t *testing.T) {
 		{"address with empty port", []string{"-data", data, "-key-file", key, "-addr", "127.0.0.1:"}, "missing port", true},
 		{"address with bad port", []string{"-data", data, "-key-file", key, "-addr", ":99999"}, "invalid port", true},
 		{"no room for objects", []string{"-data", data, "-key-file", key, "-max-object", "0"}, "must be positive", true},
-		{"missing data directory", []string{"-data", missing, "-key-file", key}, "does not exist", false},
-		{"data is a file", []string{"-data", key, "-key-file", key}, "not a directory", false},
 		{"missing key file", []string{"-data", data, "-key-file", missing}, "failed to read key file", false},
 	}
 	for _, tt := range tests {
@@ -77,9 +75,6 @@ func TestParseServeConfigRefuses(t *testing.T) {
 				t.Errorf("usage error: got %v, want %v", usage, tt.usage)
 			}
 		})
-	}
-	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the missing data directory was created: %v", err)
 	}
 }
 

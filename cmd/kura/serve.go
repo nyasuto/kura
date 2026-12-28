@@ -10,6 +10,9 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/nyasuto/kura/internal/server"
+	"github.com/nyasuto/kura/internal/store"
 )
 
 const (
@@ -20,32 +23,44 @@ const (
 )
 
 // runServe serves the store until ctx is done or the server fails.
-func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
 	config, err := parseServeConfig(args, stdout)
 	if err != nil {
 		return err
 	}
 	logger := log.New(stderr, "", log.LstdFlags)
 
-	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "kura cannot store objects yet", http.StatusNotImplemented)
-	})
+	objects, err := store.Open(config.dataDir)
+	if err != nil {
+		return fmt.Errorf("failed to open store: %w", err)
+	}
+	defer func() {
+		if closeErr := objects.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+	if damage := objects.Damage(); damage != nil {
+		logger.Printf("WARNING: some objects cannot be used:\n%v", damage)
+	}
 
 	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", config.addr)
 	if err != nil {
 		return fmt.Errorf("failed to listen: %w", err)
 	}
 	logger.Printf("listening on %s", listener.Addr())
-	return serveUntilDone(ctx, listener, limitStalls(handler, stallTimeout), logger)
+	handler := server.New(objects, server.Config{Key: config.key, MaxObject: config.maxObject, Logger: logger})
+	return serveUntilDone(ctx, listener, limitStalls(handler, stallTimeout), objects.Failed(), logger)
 }
 
 // serveUntilDone answers requests until ctx is done, and then gives the running
-// ones shutdownTimeout to finish. No handler is running any more when it returns,
-// so the caller can release what handlers use.
-func serveUntilDone(ctx context.Context, listener net.Listener, handler http.Handler, logger *log.Logger) error {
+// ones shutdownTimeout to finish. If the store fails, it stops at once. No handler
+// is running any more when it returns, so the caller can release what handlers use.
+func serveUntilDone(
+	ctx context.Context, listener net.Listener, handler http.Handler, storeFailed <-chan struct{}, logger *log.Logger,
+) error {
 	// No limit for a whole request: a large object may take long on a slow line
 	var running sync.WaitGroup // Shutdown and Close do not always wait for handlers
-	server := &http.Server{
+	httpServer := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			running.Add(1)
 			defer running.Done()
@@ -56,20 +71,25 @@ func serveUntilDone(ctx context.Context, listener net.Listener, handler http.Han
 		ErrorLog:          logger,
 	}
 	failed := make(chan error, 1)
-	go func() { failed <- server.Serve(listener) }()
+	go func() { failed <- httpServer.Serve(listener) }()
 
 	select {
 	case err := <-failed:
 		return fmt.Errorf("server failed: %w", err)
+	case <-storeFailed:
+		// Only a new process can tell from the disk what was stored
+		_ = httpServer.Close()
+		running.Wait()
+		return store.ErrFailed
 	case <-ctx.Done():
 	}
 	logger.Print("shutting down")
 	deadline, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	err := server.Shutdown(deadline)
+	err := httpServer.Shutdown(deadline)
 	if errors.Is(err, context.DeadlineExceeded) {
 		logger.Print("cutting off requests that are still running")
-		err = server.Close()
+		err = httpServer.Close()
 	}
 	running.Wait()
 	if err != nil {

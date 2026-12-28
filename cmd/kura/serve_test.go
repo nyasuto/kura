@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -10,6 +11,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/nyasuto/kura/internal/store"
 )
 
 const testTimeout = 30 * time.Second // Only reached if something is wrong
@@ -29,7 +32,7 @@ func TestServeUntilDoneFinishesRunningRequests(t *testing.T) {
 		_, _ = io.WriteString(w, "done")
 	})
 	stopped := make(chan error, 1)
-	go func() { stopped <- serveUntilDone(ctx, listener, handler, log.New(io.Discard, "", 0)) }()
+	go func() { stopped <- serveUntilDone(ctx, listener, handler, nil, log.New(io.Discard, "", 0)) }()
 
 	answer := make(chan string, 1)
 	go func() {
@@ -59,6 +62,19 @@ func TestServeUntilDoneFinishesRunningRequests(t *testing.T) {
 	}
 	if _, err := net.Dial("tcp", listener.Addr().String()); err == nil {
 		t.Error("still accepting connections")
+	}
+}
+
+func TestServeUntilDoneStopsWhenTheStoreFails(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := make(chan struct{})
+	close(failed)
+	err = serveUntilDone(t.Context(), listener, http.NotFoundHandler(), failed, log.New(io.Discard, "", 0))
+	if !errors.Is(err, store.ErrFailed) {
+		t.Errorf("got %v, want ErrFailed", err)
 	}
 }
 

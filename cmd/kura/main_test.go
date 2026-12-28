@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +16,7 @@ import (
 
 func TestRunExitCodes(t *testing.T) {
 	data := t.TempDir()
+	missing := filepath.Join(data, "missing")
 	tests := []struct {
 		name string
 		args []string
@@ -25,8 +28,9 @@ func TestRunExitCodes(t *testing.T) {
 		{"help of a command", []string{"serve", "-help"}, exitOK},
 		{"missing option", []string{"serve"}, exitUsage},
 		{"empty key", []string{"serve", "-data", data, "-key-file", writeKey(t, "")}, exitFailure},
+		{"missing data directory", []string{"serve", "-data", missing, "-key-file", writeKey(t, "secret")}, exitFailure},
 		{"check without data", []string{"check"}, exitUsage},
-		{"check of a missing directory", []string{"check", "-data", filepath.Join(data, "missing")}, exitFailure},
+		{"check of a missing directory", []string{"check", "-data", missing}, exitFailure},
 		{"check", []string{"check", "-data", data}, exitFailure}, // Not implemented
 	}
 	for _, tt := range tests {
@@ -41,6 +45,9 @@ func TestRunExitCodes(t *testing.T) {
 				t.Errorf("exit code %d, but stderr is %q", got, stderr.String())
 			}
 		})
+	}
+	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the missing data directory was created: %v", err)
 	}
 }
 
@@ -68,11 +75,21 @@ func TestServeAnswersAndStops(t *testing.T) {
 	}
 	go func() { _, _ = io.Copy(io.Discard, logReader) }()
 
-	response, err := http.Get("http://" + addr + "/")
-	if err != nil {
-		t.Fatal(err)
+	for _, method := range []string{http.MethodPut, http.MethodGet} {
+		request, err := http.NewRequest(method, "http://"+addr+"/v1/objects/a", strings.NewReader("content"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer secret")
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		if response.StatusCode >= 300 {
+			t.Errorf("%s: got status %d", method, response.StatusCode)
+		}
 	}
-	_ = response.Body.Close()
 
 	stop()
 	select {
