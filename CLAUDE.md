@@ -16,7 +16,7 @@ PR の前に `make pr-ready` を通す(golangci-lint 2.x が要る。CI で使�
 
 ## 構成
 
-- `cmd/kura`: 引数の解釈と、サーバーの起動と停止。
+- `cmd/kura`: 引数の解釈、サーバーの起動と停止、検査の結果の出力。
 - `internal/server`: HTTP の口。依頼を store の操作に、store のエラーを状態コードに直す。エラーは必ず `answerError` で返す(中身を読み捨ててから断る)。
 - `internal/store`: 保存の芯。守る約束のほとんどはここで決まる。HTTP のことは知らない。
   - ディスクを変える操作は、すべて `disk`(`disk.go`)を通す。テストは、これを差し替えて 1 手ずつ失敗させ、停電のあとに残るものを作る(`crash_test.go`)。

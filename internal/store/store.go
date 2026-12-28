@@ -68,9 +68,10 @@ type Store struct {
 	// before mu.
 	commit sync.Mutex
 
-	mu      sync.RWMutex // Guards index and failure; never held during disk access
-	index   *index
-	failure error
+	mu        sync.RWMutex // Guards the following; never held during disk access
+	index     *index
+	failure   error
+	lastCheck *Report // Not changed after it was set
 
 	isNew bool
 
@@ -152,7 +153,7 @@ func (s *Store) Failed() <-chan struct{} { return s.failed }
 func (s *Store) Damage() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.index.damage()
+	return errors.Join(s.index.damage()...)
 }
 
 // PutRequest describes an object to store.
@@ -242,11 +243,16 @@ func (s *Store) Get(ctx context.Context, name string) (*Object, error) {
 	if record.Deleted {
 		return nil, ErrNotFound
 	}
-	content, err := openContent(ctx, s.layout, record, func(file *os.File, err error) { s.noteDamage(record.Hash, file, err) })
+	content, err := s.openContent(ctx, record)
 	if err != nil {
 		return nil, err
 	}
 	return &Object{Record: record, Content: content}, nil
+}
+
+// openContent opens the content of the record so that damage is noted.
+func (s *Store) openContent(ctx context.Context, record Record) (*Content, error) {
+	return openContent(ctx, s.layout, record, func(file *os.File, err error) { s.noteDamage(record.Hash, file, err) })
 }
 
 // Page is a part of the list of all objects.

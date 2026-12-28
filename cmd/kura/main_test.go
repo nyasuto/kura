@@ -34,7 +34,7 @@ func TestRunExitCodes(t *testing.T) {
 		{"missing data directory", []string{"serve", "-data", missing, "-key-file", writeKey(t, "secret")}, exitFailure},
 		{"check without data", []string{"check"}, exitUsage},
 		{"check of a missing directory", []string{"check", "-data", missing}, exitFailure},
-		{"check", []string{"check", "-data", data}, exitFailure}, // Not implemented
+		{"check of an empty directory", []string{"check", "-data", data}, exitFailure},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

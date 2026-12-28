@@ -8,11 +8,14 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 )
 
 const (
 	defaultAddr      = "127.0.0.1:8090" // moz-server uses 8080
 	defaultMaxObject = 1 << 30
+
+	defaultCheckInterval = 24 * time.Hour
 
 	maxKeyFile = 4096
 )
@@ -22,6 +25,8 @@ type serveConfig struct {
 	dataDir   string
 	key       string // Clients send it as "Authorization: Bearer <key>"
 	maxObject int64  // Size limit of one object in bytes
+
+	checkInterval time.Duration
 }
 
 // parseServeConfig reads the options of "kura serve" and the files they name.
@@ -35,6 +40,8 @@ func parseServeConfig(args []string, help io.Writer) (serveConfig, error) {
 	keyFile := flags.String("key-file", "",
 		"file with the key that clients must send as \"Authorization: Bearer KEY\" (required)")
 	flags.Int64Var(&config.maxObject, "max-object", defaultMaxObject, "size limit of one object in bytes")
+	flags.DurationVar(&config.checkInterval, "check-interval", defaultCheckInterval,
+		"time from one check of all objects to the next; the first one runs at the start")
 
 	if err := parseFlags(flags, args, help); err != nil {
 		return serveConfig{}, err
@@ -44,6 +51,9 @@ func parseServeConfig(args []string, help io.Writer) (serveConfig, error) {
 	}
 	if config.maxObject <= 0 {
 		return serveConfig{}, usageError{fmt.Errorf("-max-object must be positive: %d", config.maxObject)}
+	}
+	if config.checkInterval <= 0 {
+		return serveConfig{}, usageError{fmt.Errorf("-check-interval must be positive: %v", config.checkInterval)}
 	}
 	if _, port, err := net.SplitHostPort(config.addr); err != nil {
 		return serveConfig{}, usageError{fmt.Errorf("invalid -addr: %w", err)}

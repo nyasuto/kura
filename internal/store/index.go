@@ -1,7 +1,6 @@
 package store
 
 import (
-	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -22,6 +21,11 @@ type index struct {
 	// time than the syncs that every change needs. With a million it takes some
 	// milliseconds, in which readers wait, too; many more would need a tree.
 	names []string
+
+	// Number of objects that use a content. Unused ones are not in the map.
+	contents     map[Hash]int
+	bytes        int64 // Sum of the sizes of all objects
+	contentBytes int64 // Like bytes, but contents that several objects share count once
 
 	// Record files that cannot be read, by path. The names in them are unknown,
 	// but each path follows from the name.
@@ -57,6 +61,7 @@ func loadIndex(l layout) (*index, error) {
 func newIndex(records []Record, damaged map[string]error) *index {
 	idx := &index{
 		records:         make(map[string]Record, len(records)),
+		contents:        make(map[Hash]int),
 		damaged:         damaged,
 		damagedContents: make(map[Hash]error),
 	}
@@ -64,6 +69,7 @@ func newIndex(records []Record, damaged map[string]error) *index {
 		idx.records[record.Name] = record
 		if !record.Deleted {
 			idx.names = append(idx.names, record.Name)
+			idx.use(record, 1)
 		}
 	}
 	slices.Sort(idx.names)
@@ -72,6 +78,12 @@ func newIndex(records []Record, damaged map[string]error) *index {
 
 // set adds the record or replaces the previous one of the same name.
 func (idx *index) set(record Record) {
+	if old, ok := idx.records[record.Name]; ok && !old.Deleted {
+		idx.use(old, -1)
+	}
+	if !record.Deleted {
+		idx.use(record, 1)
+	}
 	idx.records[record.Name] = record
 	position, listed := slices.BinarySearch(idx.names, record.Name)
 	switch {
@@ -79,6 +91,29 @@ func (idx *index) set(record Record) {
 		idx.names = slices.Insert(idx.names, position, record.Name)
 	case listed && record.Deleted:
 		idx.names = slices.Delete(idx.names, position, position+1)
+	}
+}
+
+// use counts one object more (1) or less (-1) with the content of the record.
+func (idx *index) use(record Record, change int) {
+	before := idx.contents[record.Hash]
+	after := before + change
+	idx.bytes += int64(change) * record.Size
+	if before == 0 {
+		idx.contentBytes += record.Size
+	}
+	if after > 0 {
+		idx.contents[record.Hash] = after
+		return
+	}
+	idx.contentBytes -= record.Size
+	delete(idx.contents, record.Hash)
+}
+
+func (idx *index) status() Status {
+	return Status{
+		Objects: len(idx.names), Bytes: idx.bytes, Deleted: len(idx.records) - len(idx.names),
+		Contents: len(idx.contents), ContentBytes: idx.contentBytes, Damaged: len(idx.damage()),
 	}
 }
 
@@ -128,16 +163,26 @@ func (idx *index) find(l layout, name string) (Record, error) {
 	return Record{Name: name, Deleted: true}, nil
 }
 
-// damage returns an error for each damaged record and object, or nil.
-func (idx *index) damage() error {
-	errs := slices.Collect(maps.Values(idx.damaged))
-	if len(idx.damagedContents) > 0 { // Usually there is no need to look at all records
-		for name, record := range idx.records {
-			if err, ok := idx.damagedContents[record.Hash]; ok && !record.Deleted {
-				errs = append(errs, fmt.Errorf("object %q: %w", name, err))
-			}
+// damage returns an error for each damaged record and object.
+func (idx *index) damage() []error {
+	return append(sortedErrors(slices.Collect(maps.Values(idx.damaged))), idx.damagedObjects()...)
+}
+
+// damagedObjects returns an error for each object with a damaged content.
+func (idx *index) damagedObjects() []error {
+	if len(idx.damagedContents) == 0 { // Usually there is no need to look at all records
+		return nil
+	}
+	var errs []error
+	for name, record := range idx.records {
+		if err, ok := idx.damagedContents[record.Hash]; ok && !record.Deleted {
+			errs = append(errs, fmt.Errorf("object %q: %w", name, err))
 		}
 	}
+	return sortedErrors(errs)
+}
+
+func sortedErrors(errs []error) []error {
 	slices.SortFunc(errs, func(a, b error) int { return strings.Compare(a.Error(), b.Error()) })
-	return errors.Join(errs...)
+	return errs
 }

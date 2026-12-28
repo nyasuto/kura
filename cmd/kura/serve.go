@@ -51,6 +51,14 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (err
 		return fmt.Errorf("failed to listen: %w", err)
 	}
 	logger.Printf("listening on %s", listener.Addr())
+
+	// Ends before the store is closed
+	background, stopBackground := context.WithCancel(ctx)
+	var tasks sync.WaitGroup
+	defer tasks.Wait()
+	defer stopBackground()
+	tasks.Go(func() { checkRegularly(background, objects, config.checkInterval, logger) })
+
 	handler := server.New(objects, server.Config{
 		Key: config.key, MaxObject: config.maxObject, StallTimeout: stallTimeout, Logger: logger,
 	})
