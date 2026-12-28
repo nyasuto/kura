@@ -59,6 +59,27 @@ func (l layout) folders(parent string) []string {
 	return folders
 }
 
+// walkFolders calls visit for each file in the folders until it returns an error.
+// It calls failed for a folder that cannot be listed, and goes on if that returns
+// nil.
+func walkFolders(folders []string, visit func(path string, entry fs.DirEntry) error, failed func(error) error) error {
+	for _, folder := range folders {
+		entries, err := os.ReadDir(folder)
+		if err != nil {
+			if err := failed(fmt.Errorf("failed to list folder: %w", err)); err != nil {
+				return err
+			}
+			continue
+		}
+		for _, entry := range entries {
+			if err := visit(filepath.Join(folder, entry.Name()), entry); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // resolveDir returns the path of the data directory without symbolic links.
 func resolveDir(dir string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(dir)

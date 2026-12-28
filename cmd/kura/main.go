@@ -52,7 +52,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "serve":
 		err = runServe(ctx, rest, stdout, stderr)
 	case "check":
-		err = runCheck(ctx, rest, stdout)
+		err = runCheck(ctx, rest, stdout, stderr)
 	case "help", "-h", "-help", "--help":
 		_, _ = fmt.Fprint(stdout, usageText)
 	default:

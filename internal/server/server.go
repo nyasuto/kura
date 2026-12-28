@@ -16,6 +16,7 @@ import (
 const (
 	listPath    = "/v1/objects"
 	objectsPath = listPath + "/" // The name follows
+	statusPath  = "/v1/status"
 )
 
 // Config holds the settings of the server.
@@ -52,6 +53,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case listPath:
 		s.serveList(w, r)
+	case statusPath:
+		s.serveStatus(w, r)
 	default:
 		s.answerError(w, r, &requestError{http.StatusNotFound, "no such path"})
 	}

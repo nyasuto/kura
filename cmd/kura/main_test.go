@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,7 +35,7 @@ func TestRunExitCodes(t *testing.T) {
 		{"missing data directory", []string{"serve", "-data", missing, "-key-file", writeKey(t, "secret")}, exitFailure},
 		{"check without data", []string{"check"}, exitUsage},
 		{"check of a missing directory", []string{"check", "-data", missing}, exitFailure},
-		{"check", []string{"check", "-data", data}, exitFailure}, // Not implemented
+		{"check of an empty directory", []string{"check", "-data", data}, exitFailure},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -56,14 +57,27 @@ func TestRunExitCodes(t *testing.T) {
 
 // startServer runs "kura serve" with a new store and more arguments, and returns
 // its address and its exit code to come.
+//
+// Nothing may be logged once run has returned: whatever still ran then would use a
+// store that is closed.
 func startServer(t *testing.T, ctx context.Context, data string, args ...string) (addr string, exit <-chan int) {
 	t.Helper()
-	logReader, logWriter := io.Pipe()
+	logReader, logPipe := io.Pipe()
+	var ended atomic.Bool
+	logWriter := writerFunc(func(p []byte) (int, error) {
+		if ended.Load() {
+			t.Errorf("logged after the end: %s", p)
+		}
+		return logPipe.Write(p)
+	})
 	args = append([]string{"serve", "-data", data, "-key-file", writeKey(t, "secret"), "-addr", "127.0.0.1:0"}, args...)
 	code := make(chan int, 1)
 	go func() {
-		code <- run(ctx, args, io.Discard, logWriter)
-		_ = logWriter.Close()
+		result := run(ctx, args, io.Discard, logWriter)
+		ended.Store(true)
+		_ = logPipe.Close()
+		time.Sleep(10 * time.Millisecond) // For whatever still runs
+		code <- result
 	}()
 
 	for lines := bufio.NewScanner(logReader); addr == ""; {
@@ -75,6 +89,10 @@ func startServer(t *testing.T, ctx context.Context, data string, args ...string)
 	go func() { _, _ = io.Copy(io.Discard, logReader) }()
 	return addr, code
 }
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 func waitForExit(t *testing.T, exit <-chan int, want int) {
 	t.Helper()
@@ -129,7 +147,7 @@ func TestServeAnswersAndStops(t *testing.T) {
 
 func TestServeEndsWhenTheDiskFails(t *testing.T) {
 	data := t.TempDir()
-	addr, exit := startServer(t, t.Context(), data)
+	addr, exit := startServer(t, t.Context(), data, "-check-interval", "1ms")
 	// A folder in the place of the content makes the rename fail
 	hash := store.Hash(sha256.Sum256([]byte("content"))).String()
 	if err := os.Mkdir(filepath.Join(data, "blobs", hash[:2], hash), 0o700); err != nil {
