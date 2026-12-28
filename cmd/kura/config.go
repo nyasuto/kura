@@ -45,7 +45,7 @@ func parseServeConfig(args []string, help io.Writer) (serveConfig, error) {
 	flags.DurationVar(&config.checkInterval, "check-interval", defaultCheckInterval,
 		"time from one check of all objects to the next; the first one runs at the start")
 	flags.DurationVar(&config.sweepInterval, "sweep-interval", defaultSweepInterval,
-		"time from one removal of unused contents to the next; the first one runs at the start")
+		"time from the start to the first removal of unused contents, and from one to the next")
 
 	if err := parseFlags(flags, args, help); err != nil {
 		return serveConfig{}, err

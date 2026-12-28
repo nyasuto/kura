@@ -73,6 +73,9 @@ func TestSweepKeepsUnknownFiles(t *testing.T) {
 	if got := mustSweep(t, s); got.Contents != 1 {
 		t.Errorf("removed %+v", got)
 	}
+	if report, problems := check(t, s.Check); report.ContentProblems != len(unknown) || report.Unused != 0 {
+		t.Errorf("got %+v with problems %q", report, problems)
+	}
 	for _, name := range unknown {
 		if _, err := os.Lstat(filepath.Join(folder, name)); err != nil {
 			t.Error(err)
@@ -117,6 +120,98 @@ func TestNothingIsSweptWhileRecordsAreDamaged(t *testing.T) {
 		t.Errorf("after the repair: removed %+v", got)
 	}
 	checkState(t, s, state{"a": {"x"}, "b": {"new"}})
+}
+
+func TestNothingIsSweptWithoutRecords(t *testing.T) {
+	s, dir := openTemp(t)
+	path := s.layout.record("a")
+	mustPut(t, s, "a", "x")
+	record, err := os.ReadFile(path)
+	if err == nil {
+		err = os.Remove(path)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	s = mustReopen(t, dir)
+	if swept, err := s.Sweep(t.Context()); !errors.Is(err, ErrNotSwept) {
+		t.Errorf("without any record: removed %+v, %v", swept, err)
+	}
+
+	mustPut(t, s, "b", "y")
+	if err := os.WriteFile(path, record, 0o600); err != nil { // Too late to be in memory
+		t.Fatal(err)
+	}
+	if _, problems := check(t, s.Check); !strings.Contains(problems, "was not there when the store was opened") {
+		t.Errorf("got problems %q", problems)
+	}
+	if swept, err := s.Sweep(t.Context()); !errors.Is(err, ErrNotSwept) {
+		t.Errorf("with a restored record: removed %+v, %v", swept, err)
+	}
+	_ = s.Close()
+	s = mustReopen(t, dir)
+	mustSweep(t, s)
+	checkState(t, s, state{"a": {"x"}, "b": {"y"}})
+}
+
+func TestNothingIsSweptWithoutFolders(t *testing.T) {
+	s, dir := openTemp(t)
+	mustPut(t, s, "a", "x")
+	mustPut(t, s, "b", "x")
+	mustPut(t, s, "b", "y")
+	_ = s.Close()
+	if err := os.RemoveAll(filepath.Dir(s.layout.record("a"))); err != nil {
+		t.Fatal(err)
+	}
+	index, err := loadIndex(layout{dir}, func(error) error { return nil }) // As for a check
+	if err != nil {
+		t.Fatal(err)
+	}
+	if swept, err := newStore(layout{dir}, osDisk{}, index).Sweep(t.Context()); !errors.Is(err, ErrNotSwept) {
+		t.Errorf("removed %+v, %v", swept, err)
+	}
+}
+
+func TestSweepGoesOnAfterFailures(t *testing.T) {
+	d := newCrashDisk(t.TempDir())
+	s := mustOpen(t, d)
+	for i := range 10 {
+		mustPut(t, s, "a", fmt.Sprint(i))
+	}
+	failed := false
+	d.fail = func(int) error {
+		if failed {
+			return nil
+		}
+		failed = true
+		return syscall.EIO
+	}
+	if swept, err := s.Sweep(t.Context()); !errors.Is(err, syscall.EIO) || swept.Contents != 8 {
+		t.Errorf("removed %+v, %v", swept, err)
+	}
+	if swept := mustSweep(t, s); swept.Contents != 1 {
+		t.Errorf("then removed %+v", swept)
+	}
+}
+
+func TestSweptContentIsNotNotedAsDamaged(t *testing.T) {
+	s, _ := openTemp(t)
+	old := mustPut(t, s, "a", "old")
+	mustPut(t, s, "a", "new")
+	mustSweep(t, s)
+	if _, err := s.openContent(t.Context(), old); !errors.Is(err, ErrDamaged) { // As a slow reader does
+		t.Errorf("got %v", err)
+	}
+	damaged := mustPut(t, s, "b", "b")
+	damageBlob(t, s, damaged.Hash, damages["first byte"])
+	if _, err := read(s, "b"); !errors.Is(err, ErrDamaged) {
+		t.Errorf("got %v", err)
+	}
+	mustDelete(t, s, "b")
+	if noted := len(s.index.damagedContents); noted > 0 {
+		t.Errorf("%d damaged contents are noted that nobody uses", noted)
+	}
 }
 
 func TestNothingIsSweptAfterFailure(t *testing.T) {

@@ -7,9 +7,9 @@ import (
 	"io/fs"
 )
 
-// ErrNotSwept means that Sweep has removed nothing because a record is damaged. It
-// may be the only one that points to some content.
-var ErrNotSwept = errors.New("unused contents are kept while records are damaged")
+// ErrNotSwept means that Sweep has removed nothing because the records are damaged
+// or incomplete. A lost one may be the only one that points to some content.
+var ErrNotSwept = errors.New("unused contents are kept")
 
 // Swept tells what Sweep has removed.
 type Swept struct {
@@ -21,31 +21,48 @@ type Swept struct {
 // object is replaced or deleted, or when a change is interrupted. Other methods can
 // be used in the meantime; changes wait for the removal of at most one content.
 //
-// With an error, Swept tells what was removed before.
+// If some cannot be removed, it goes on with the others and returns the first error
+// in the end. With an error, Swept tells what was removed nevertheless.
 func (s *Store) Sweep(ctx context.Context) (Swept, error) {
 	var swept Swept
+	var failure error
+	noteFailure := func(err error) error {
+		if failure == nil {
+			failure = err
+		}
+		return nil
+	}
 	err := walkFolders(s.layout.folders(blobsName), func(path string, entry fs.DirEntry) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		hash, err := ParseHash(entry.Name())
-		if err != nil || s.layout.blob(hash) != path || !entry.Type().IsRegular() {
-			return nil // Not made by us. A check tells about it
+		hash, ok := s.layout.parseBlob(path, entry)
+		if !ok {
+			return nil // A check tells about it
 		}
 		info, err := entry.Info()
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("failed to look at content: %w", err)
+			return noteFailure(fmt.Errorf("failed to look at content: %w", err))
 		}
 		removed, err := s.removeUnused(hash)
 		if removed {
 			swept.Contents++
 			swept.Bytes += info.Size()
 		}
-		return err
-	}, func(err error) error { return err })
+		if errors.Is(err, ErrNotSwept) || errors.Is(err, ErrFailed) {
+			return err // The same for all contents
+		}
+		if err != nil {
+			return noteFailure(err)
+		}
+		return nil
+	}, noteFailure)
+	if err == nil {
+		err = failure
+	}
 	return swept, err
 }
 
@@ -62,16 +79,16 @@ func (s *Store) removeUnused(hash Hash) (removed bool, err error) {
 
 	s.mu.RLock()
 	failure := s.failure
-	damaged := len(s.index.unreadable) + len(s.index.damagedRecords)
+	incomplete := s.index.checkComplete()
 	used := s.index.contents[hash] > 0
 	s.mu.RUnlock()
 	switch {
 	case failure != nil: // The latest record may not be in the index
 		return false, failure
-	case damaged > 0:
-		return false, fmt.Errorf("%w: %d", ErrNotSwept, damaged)
 	case used:
 		return false, nil
+	case incomplete != nil:
+		return false, fmt.Errorf("%w: %w", ErrNotSwept, incomplete)
 	}
 	err = s.disk.remove(s.layout.blob(hash))
 	if errors.Is(err, fs.ErrNotExist) { // Another sweep was faster

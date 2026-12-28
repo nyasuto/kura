@@ -125,6 +125,7 @@ func checkPowerCuts(t *testing.T, d *crashDisk, expected state) {
 			continue
 		}
 		found := checkState(t, s, expected)
+		mustPut(t, s, "new", "new")
 		if _, err := s.Sweep(t.Context()); err != nil { // Must not remove what is left of the changes
 			t.Error(err)
 		}

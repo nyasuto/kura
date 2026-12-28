@@ -30,15 +30,17 @@ type index struct {
 	contentBytes int64 // Like bytes, but contents that several objects share count once
 
 	// Record files that could not be read when the store was opened, by path. The
-	// names in them are unknown, but each path follows from the name.
+	// names in them are unknown, but each path follows from the name. A check adds
+	// files that it finds and that are not in memory.
 	unreadable map[string]error
+
+	missingFolders int // Those with records that could not be listed
 
 	// Damage that a check found since then in the files of the records above, by
 	// name. The records in memory are still good.
 	damagedRecords map[string]error
 
-	// Contents that a reader found to be damaged. They may not belong to any
-	// object any more.
+	// Used contents that a reader found to be damaged.
 	damagedContents map[Hash]error
 }
 
@@ -46,6 +48,7 @@ type index struct {
 // listed, and leaves out its records if that returns nil.
 func loadIndex(l layout, failed func(error) error) (*index, error) {
 	var records []Record
+	missingFolders := 0
 	unreadable := make(map[string]error)
 	err := walkFolders(l.folders(namesName), func(path string, _ fs.DirEntry) error {
 		record, err := readRecord(l, path)
@@ -58,11 +61,13 @@ func loadIndex(l layout, failed func(error) error) (*index, error) {
 			records = append(records, record)
 		}
 		return nil
-	}, failed)
+	}, func(err error) error { missingFolders++; return failed(err) })
 	if err != nil {
 		return nil, fmt.Errorf("failed to read records: %w", err)
 	}
-	return newIndex(records, unreadable), nil
+	idx := newIndex(records, unreadable)
+	idx.missingFolders = missingFolders
+	return idx, nil
 }
 
 func newIndex(records []Record, unreadable map[string]error) *index {
@@ -117,6 +122,7 @@ func (idx *index) use(record Record, change int) {
 	}
 	idx.contentBytes -= record.Size
 	delete(idx.contents, record.Hash)
+	delete(idx.damagedContents, record.Hash)
 }
 
 func (idx *index) status() Status {
@@ -180,8 +186,28 @@ func (idx *index) find(l layout, name string) (Record, error) {
 
 // damage returns an error for each damaged record and object.
 func (idx *index) damage() []error {
-	records := slices.AppendSeq(slices.Collect(maps.Values(idx.unreadable)), maps.Values(idx.damagedRecords))
-	return append(sortedErrors(records), idx.damagedObjects()...)
+	return append(idx.recordDamage(), idx.damagedObjects()...)
+}
+
+// recordDamage returns an error for each damaged record.
+func (idx *index) recordDamage() []error {
+	return sortedErrors(slices.AppendSeq(slices.Collect(maps.Values(idx.unreadable)), maps.Values(idx.damagedRecords)))
+}
+
+// checkComplete returns an error if there may be records that are not in memory,
+// now or after the next start. The contents of their objects look unused. Whatever
+// makes records unavailable has to be known here.
+func (idx *index) checkComplete() error {
+	damage := idx.recordDamage()
+	switch {
+	case idx.missingFolders > 0:
+		return fmt.Errorf("%d folders with records are missing", idx.missingFolders)
+	case len(damage) > 0:
+		return fmt.Errorf("%d records are damaged, first %w", len(damage), damage[0])
+	case len(idx.records) == 0: // The record of a deleted object stays, so there should be some
+		return errors.New("there are no records at all")
+	}
+	return nil
 }
 
 // damagedObjects returns an error for each object with a damaged content.

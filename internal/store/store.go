@@ -304,7 +304,9 @@ func (s *Store) noteDamage(hash Hash, file *os.File, cause error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.index.damagedContents[hash] = cause
+	if s.index.contents[hash] > 0 { // Otherwise it may have been swept
+		s.index.damagedContents[hash] = cause
+	}
 }
 
 func isSameFile(file *os.File, info fs.FileInfo) bool {

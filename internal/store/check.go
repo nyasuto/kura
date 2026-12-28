@@ -157,17 +157,20 @@ func (s *Store) checkRecord(path, name string) error {
 	s.commit.Lock()
 	defer s.commit.Unlock()
 	err := s.compareRecord(path)
-	if name == "" || isShortage(err) {
+	if isShortage(err) {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err == nil { // Someone may have repaired the file by hand
+	switch {
+	case err == nil: // Someone may have repaired the file by hand
 		delete(s.index.damagedRecords, name)
-		return nil
+	case name == "":
+		s.index.unreadable[path] = err
+	default:
+		err = fmt.Errorf("object %q: %w", name, err)
+		s.index.damagedRecords[name] = err
 	}
-	err = fmt.Errorf("object %q: %w", name, err)
-	s.index.damagedRecords[name] = err
 	return err
 }
 
@@ -263,8 +266,8 @@ func (c *checker) checkBlobFiles(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		hash, err := ParseHash(entry.Name())
-		if err != nil || s.layout.blob(hash) != path {
+		hash, ok := s.layout.parseBlob(path, entry)
+		if !ok {
 			return c.found(&c.report.ContentProblems, fmt.Errorf("unknown file %s", path))
 		}
 		s.mu.RLock()
