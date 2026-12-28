@@ -302,7 +302,7 @@ func TestRefusedRawRequests(t *testing.T) {
 		{"range in the second line", "1.1",
 			"Content-Length: 0\r\nContent-Range:\r\nContent-Range: bytes 0-4/10\r\n", http.StatusBadRequest},
 		{"digest after the content", "1.1",
-			"Transfer-Encoding: chunked\r\nTrailer: Content-Digest\r\n", http.StatusBadRequest},
+			"Expect: 100-continue\r\nTransfer-Encoding: chunked\r\nTrailer: Content-Digest\r\n", http.StatusBadRequest},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -362,13 +362,16 @@ func TestUnusableNames(t *testing.T) {
 	}
 }
 
-// raw sends the start of a request as it is, adds the key, and returns the status
-// of the answer.
-func (s testServer) raw(start string) int {
+// raw sends the start of a request as it is, the key and the whole body, and then
+// returns the status of the answer.
+func (s testServer) raw(start string, body ...byte) int {
 	s.t.Helper()
 	conn := s.dial()
 	defer func() { _ = conn.Close() }()
-	_, _ = io.WriteString(conn, start+"Host: kura\r\nAuthorization: Bearer "+testKey+"\r\n\r\n")
+	request := start + "Host: kura\r\nAuthorization: Bearer " + testKey + "\r\n\r\n"
+	if _, err := conn.Write(append([]byte(request), body...)); err != nil {
+		s.t.Fatal(err)
+	}
 	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	if err != nil {
 		s.t.Fatal(err)
@@ -435,6 +438,29 @@ func TestRefusedPutDoesNotAskForTheContent(t *testing.T) {
 	}
 }
 
+func TestRefusalReachesClientsThatSendEverythingFirst(t *testing.T) {
+	const size = 10 << 20 // More than fits into the buffers of the connection
+	s := newTestServer(t, size)
+	s.put("a", "first").expect(t, "preparation", http.StatusCreated)
+	tests := []struct {
+		name, target, header string
+		want                 int
+	}{
+		{"condition", "a", "If-None-Match: *\r\n", http.StatusPreconditionFailed},
+		{"header", "a", "Content-Encoding: gzip\r\n", http.StatusUnsupportedMediaType},
+		{"name", "a//b", "", http.StatusBadRequest},
+		{"query", "a?b", "", http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := fmt.Sprintf("PUT %s%s HTTP/1.1\r\nContent-Length: %d\r\n%s", objectsPath, tt.target, size, tt.header)
+			if got := s.raw(start, make([]byte, size)...); got != tt.want {
+				t.Errorf("got status %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCutOffUploadLeavesNothing(t *testing.T) {
 	s := newTestServer(t, 1<<20)
 	for name, start := range map[string]string{
@@ -464,6 +490,7 @@ func waitFor(t *testing.T, what string, done func() bool) {
 func TestMemoryDoesNotGrowWithTheObject(t *testing.T) {
 	const size, limit = 128 << 20, 16 << 20
 	s := newTestServer(t, size)
+	runtime.GC() // Do not count what other tests have left behind
 
 	ctx, stop := context.WithCancel(t.Context())
 	peak := make(chan uint64)

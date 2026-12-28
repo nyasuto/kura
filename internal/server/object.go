@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -20,7 +21,7 @@ func (s *server) serveObject(w http.ResponseWriter, r *http.Request, name string
 	}
 	// Most likely a name with a question mark that was not encoded
 	if r.URL.RawQuery != "" || r.URL.ForceQuery {
-		http.Error(w, "unexpected query (write ? in a name as %3F)", http.StatusBadRequest)
+		s.answerError(w, r, badRequestf("unexpected query (write ? in a name as %%3F)"))
 		return
 	}
 	switch r.Method {
@@ -100,6 +101,7 @@ func setRecordHeaders(w http.ResponseWriter, record store.Record) {
 
 // answerError turns an error into a response.
 func (s *server) answerError(w http.ResponseWriter, r *http.Request, err error) {
+	s.discardBody(r)
 	if failed, ok := errors.AsType[*store.ConditionError](err); ok && !failed.Current.Deleted {
 		// Tells a client that repeats a request whether its content is there
 		setRecordHeaders(w, failed.Current)
@@ -109,6 +111,18 @@ func (s *server) answerError(w http.ResponseWriter, r *http.Request, err error) 
 		s.config.Logger.Printf("%s %q: %v", r.Method, r.URL.Path, err)
 	}
 	http.Error(w, message, status)
+}
+
+// discardBody reads what the client still sends. Closing the connection instead
+// would leave clients that do not look for an answer before they have sent
+// everything without one. nginx is among them, if it does not store the request.
+//
+// A client that asks first (Expect: 100-continue) does not send anything after a
+// refusal. One that sends too much is cut off.
+func (s *server) discardBody(r *http.Request) {
+	if r.Header.Get("Expect") == "" && r.ContentLength <= s.config.MaxObject {
+		_, _ = io.CopyN(io.Discard, r.Body, s.config.MaxObject)
+	}
 }
 
 // describeError returns the status and the message for the client. The message of
