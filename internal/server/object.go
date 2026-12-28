@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nyasuto/kura/internal/store"
@@ -52,8 +53,19 @@ func (s *server) getObject(w http.ResponseWriter, r *http.Request, name string) 
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// Several ranges in one answer are never worth it, and may be ignored
+	if strings.Contains(r.Header.Get("Range"), ",") {
+		r.Header.Del("Range")
+	}
 	// No modification time: dates in conditions are only exact to the second
 	http.ServeContent(w, r, "", time.Time{}, object.Content)
+
+	if err := object.Content.Err(); err != nil {
+		s.config.Logger.Printf("%s %q: %v", r.Method, r.URL.Path, err)
+		// The status is on its way already. Closing the connection before the
+		// announced length is the only way left to tell the client
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func (s *server) putObject(w http.ResponseWriter, r *http.Request, name string) {

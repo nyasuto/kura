@@ -33,8 +33,9 @@ const (
 // testServer is a running server with an empty store.
 type testServer struct {
 	*httptest.Server
-	t    *testing.T
-	data string
+	transport http.RoundTripper // Does not follow redirects, which must not happen
+	t         *testing.T
+	data      string
 }
 
 func newTestServer(t *testing.T, maxObject int64) testServer {
@@ -49,7 +50,7 @@ func newTestServer(t *testing.T, maxObject int64) testServer {
 		Key: testKey, MaxObject: maxObject, StallTimeout: testStallTimeout, Logger: log.New(io.Discard, "", 0),
 	}))
 	t.Cleanup(server.Close)
-	return testServer{Server: server, t: t, data: data}
+	return testServer{Server: server, transport: server.Client().Transport, t: t, data: data}
 }
 
 type answer struct {
@@ -69,8 +70,7 @@ func (s testServer) do(method, path string, body io.Reader, headers ...string) a
 	for i := 0; i < len(headers); i += 2 {
 		request.Header.Set(headers[i], headers[i+1])
 	}
-	// Without redirects, which must not happen
-	response, err := http.DefaultTransport.RoundTrip(request)
+	response, err := s.transport.RoundTrip(request)
 	if err != nil {
 		s.t.Fatal(err)
 	}

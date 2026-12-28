@@ -3,8 +3,10 @@ package store
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // index holds all records in memory. It only contains records that are durable
@@ -15,11 +17,17 @@ type index struct {
 	// Record files that cannot be read, by path. The names in them are unknown,
 	// but each path follows from the name.
 	damaged map[string]error
+
+	damagedContents map[Hash]error
 }
 
 // loadIndex reads all record files.
 func loadIndex(l layout) (*index, error) {
-	idx := &index{records: make(map[string]Record), damaged: make(map[string]error)}
+	idx := &index{
+		records:         make(map[string]Record),
+		damaged:         make(map[string]error),
+		damagedContents: make(map[Hash]error),
+	}
 	for _, folder := range l.folders(namesName) {
 		entries, err := os.ReadDir(folder)
 		if err != nil {
@@ -70,9 +78,8 @@ func (idx *index) find(l layout, name string) (Record, error) {
 }
 
 func (idx *index) damage() error {
-	errs := make([]error, 0, len(idx.damaged))
-	for _, err := range idx.damaged {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return errors.Join(slices.Concat(
+		slices.Collect(maps.Values(idx.damaged)),
+		slices.Collect(maps.Values(idx.damagedContents)),
+	)...)
 }

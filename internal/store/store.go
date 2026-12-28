@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -143,8 +142,12 @@ func (s *Store) IsNew() bool { return s.isNew }
 // process should end then, so that the next one can open the store.
 func (s *Store) Failed() <-chan struct{} { return s.failed }
 
-// Damage returns an error for the records that could not be read when the store
-// was opened, or nil. Their objects can be neither read nor changed.
+// Damage returns an error for everything that is known to be damaged, or nil. That
+// is
+//   - the records that could not be read when the store was opened, whose objects
+//     can be neither read nor changed, and
+//   - the contents that a reader found to be damaged. Storing the same content
+//     again, under any name, repairs them.
 func (s *Store) Damage() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -218,11 +221,10 @@ func (s *Store) Delete(name string, condition Condition) error {
 	return err
 }
 
-// Object is an object that is being read. The caller must close Content, which is
-// not compared with the hash and the size in the record yet (issue 4).
+// Object is an object that is being read. The caller must close Content.
 type Object struct {
 	Record  Record
-	Content io.ReadSeekCloser
+	Content *Content
 }
 
 // Get opens an object for reading. Changes to the object do not affect the
@@ -238,14 +240,23 @@ func (s *Store) Get(name string) (*Object, error) {
 	if record.Deleted {
 		return nil, ErrNotFound
 	}
-	file, err := os.Open(s.layout.blob(record.Hash))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("%w: content of %q is missing: %w", ErrDamaged, name, err)
+	report := func(err error) { s.noteDamage(record.Hash, err) }
+	content, err := openContent(s.layout, record, report)
+	if err != nil {
+		report(err)
+		return nil, err
 	}
-	if err != nil { // Such as too many open files, which says nothing about the content
-		return nil, fmt.Errorf("failed to open content of %q: %w", name, err)
+	return &Object{Record: record, Content: content}, nil
+}
+
+// noteDamage remembers what is wrong with a content, if it is damaged.
+func (s *Store) noteDamage(hash Hash, err error) {
+	if !errors.Is(err, ErrDamaged) {
+		return
 	}
-	return &Object{Record: record, Content: file}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.index.damagedContents[hash] = err
 }
 
 // expect returns the latest record of the name if it meets the condition.
@@ -336,6 +347,7 @@ func (s *Store) replaceRecord(current, next Record) (Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.index.set(next)
+	delete(s.index.damagedContents, next.Hash) // It was just written
 	return next, nil
 }
 
