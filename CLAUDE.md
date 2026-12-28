@@ -9,6 +9,7 @@
 make build      # bin/kura をビルド
 make test       # 全テスト(-race)
 make pr-ready   # 整形、lint、ビルド、テスト。CI の Quality と同じもの
+make soak       # 強制終了を 1,000 回続ける通し試験。保存、掃除、起動を変えたら回す
 make vulncheck  # 依存と標準ライブラリの脆弱性。CI は PR と週 1 回に動かす
 ```
 
@@ -20,6 +21,7 @@ PR の前に `make pr-ready` を通す(golangci-lint 2.x が要る。CI で使�
 - `internal/server`: HTTP の口。依頼を store の操作に、store のエラーを状態コードに直す。エラーは必ず `answerError` で返す(中身を読み捨ててから断る)。
 - `internal/store`: 保存の芯。守る約束のほとんどはここで決まる。HTTP のことは知らない。
   - ディスクを変える操作は、すべて `disk`(`disk.go`)を通す。テストは、これを差し替えて 1 手ずつ失敗させ、停電のあとに残るものを作る(`crash_test.go`)。
+- `e2e`: ビルドした `kura` を強制終了し続ける通し試験。わざと壊した版(`broken_test.go`)は、ソースの一部を置き換えて作る。その部分を書き換えたら、同じ誤りになる置き換え方に直す。
 
 ## 守る約束
 

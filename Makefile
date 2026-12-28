@@ -18,9 +18,12 @@ lint: ## Run the linters (golangci-lint 2.x)
 test: ## Run all tests with the race detector
 	go test -race ./...
 
+soak: ## Kill the server 1000 times under load (about 5 minutes; KILLS=n for another number)
+	go test ./e2e -run Survive -count=1 -v -timeout 2h -kills $(or $(KILLS),1000)
+
 vulncheck: ## Look for known vulnerabilities
 	go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
 pr-ready: fmt-check lint build test ## The Quality job of CI; run before a PR
 
-.PHONY: help build fmt fmt-check lint test vulncheck pr-ready
+.PHONY: help build fmt fmt-check lint test soak vulncheck pr-ready
