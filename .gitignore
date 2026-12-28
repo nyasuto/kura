@@ -1,0 +1,9 @@
+# 実行ファイルとデータ
+/bin/
+/data/
+
+# Python
+__pycache__/
+
+# macOS
+.DS_Store
