@@ -12,7 +12,7 @@ make pr-ready   # 整形、lint、ビルド、テスト。CI の Quality と同�
 make vulncheck  # 依存と標準ライブラリの脆弱性。CI は PR と週 1 回に動かす
 ```
 
-PR の前に `make pr-ready` を通す(golangci-lint 2.x が要る。CI で使う版は `.github/workflows/ci.yml`)。
+PR の前に `make pr-ready` を通す(golangci-lint 2.x が要る。CI で使う版は `.github/workflows/ci.yml`)。nginx がなければ、中継越しのテストだけが飛ばされる。
 
 ## 構成
 

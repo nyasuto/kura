@@ -146,8 +146,8 @@ func (s *Store) Failed() <-chan struct{} { return s.failed }
 // is
 //   - the records that could not be read when the store was opened, whose objects
 //     can be neither read nor changed, and
-//   - the contents that a reader found to be damaged. Storing the same content
-//     again, under any name, repairs them.
+//   - the objects whose content a reader found to be damaged. Storing the same
+//     content again, under any name, repairs them.
 func (s *Store) Damage() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -202,6 +202,7 @@ func (s *Store) Put(request PutRequest) (record Record, created bool, err error)
 	if err := s.publish(content.path, s.layout.blob(content.hash)); err != nil {
 		return Record{}, false, err
 	}
+	s.forgetDamage(content.hash)
 	record, err = s.replaceRecord(current, Record{Hash: content.hash, Size: content.size, Type: request.Type})
 	return record, current.Deleted, err
 }
@@ -240,23 +241,37 @@ func (s *Store) Get(name string) (*Object, error) {
 	if record.Deleted {
 		return nil, ErrNotFound
 	}
-	report := func(err error) { s.noteDamage(record.Hash, err) }
-	content, err := openContent(s.layout, record, report)
+	content, err := openContent(s.layout, record, func(file *os.File, err error) { s.noteDamage(record.Hash, file, err) })
 	if err != nil {
-		report(err)
 		return nil, err
 	}
 	return &Object{Record: record, Content: content}, nil
 }
 
-// noteDamage remembers what is wrong with a content, if it is damaged.
-func (s *Store) noteDamage(hash Hash, err error) {
-	if !errors.Is(err, ErrDamaged) {
-		return
+// noteDamage remembers that the content with this hash is damaged. File is the one
+// that a reader has open, or nil if there was none.
+func (s *Store) noteDamage(hash Hash, file *os.File, cause error) {
+	// The content may have been stored again since the reader opened it, or be
+	// about to be
+	s.commit.Lock()
+	defer s.commit.Unlock()
+	if current, err := os.Stat(s.layout.blob(hash)); err == nil {
+		if file == nil {
+			return
+		}
+		if opened, err := file.Stat(); err != nil || !os.SameFile(opened, current) {
+			return
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.index.damagedContents[hash] = err
+	s.index.damagedContents[hash] = cause
+}
+
+func (s *Store) forgetDamage(hash Hash) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.index.damagedContents, hash)
 }
 
 // expect returns the latest record of the name if it meets the condition.
@@ -347,7 +362,6 @@ func (s *Store) replaceRecord(current, next Record) (Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.index.set(next)
-	delete(s.index.damagedContents, next.Hash) // It was just written
 	return next, nil
 }
 

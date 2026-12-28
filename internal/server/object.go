@@ -53,7 +53,8 @@ func (s *server) getObject(w http.ResponseWriter, r *http.Request, name string) 
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	// Several ranges in one answer are never worth it, and may be ignored
+	// Several ranges in one answer may be ignored. ServeContent would read them in
+	// a goroutine that can still be running when it returns
 	if strings.Contains(r.Header.Get("Range"), ",") {
 		r.Header.Del("Range")
 	}
@@ -62,7 +63,7 @@ func (s *server) getObject(w http.ResponseWriter, r *http.Request, name string) 
 
 	if err := object.Content.Err(); err != nil {
 		s.config.Logger.Printf("%s %q: %v", r.Method, r.URL.Path, err)
-		// The status is on its way already. Closing the connection before the
+		// The status may be on its way already. Closing the connection before the
 		// announced length is the only way left to tell the client
 		panic(http.ErrAbortHandler)
 	}

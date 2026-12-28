@@ -11,15 +11,16 @@ import (
 )
 
 // Content reads the content of an object and compares it with the hash in the
-// record on the way. If it is damaged, a reader of the whole content gets an error
-// that wraps ErrDamaged instead of the last bytes, and so never has a complete
-// but wrong content.
+// record on the way. If it is damaged, the read that reaches the last byte fails
+// with an error that wraps ErrDamaged. So nobody ever has a complete but wrong
+// content, not even in several parts, like a client that continues after a
+// broken connection.
 //
-// Reading only a part, or not in order from the beginning, cannot be checked.
+// Parts without the last byte are not checked.
 type Content struct {
 	file   *os.File
 	record Record
-	report func(error) // Called with every error
+	report func(*os.File, error) // Called with every error
 
 	offset int64
 	hasher hash.Hash // Of the first hashed bytes
@@ -28,18 +29,20 @@ type Content struct {
 }
 
 // openContent opens the blob that the record points to.
-func openContent(l layout, record Record, report func(error)) (*Content, error) {
+func openContent(l layout, record Record, report func(*os.File, error)) (*Content, error) {
 	file, err := os.Open(l.blob(record.Hash))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("%w: content of %q is missing: %w", ErrDamaged, record.Name, err)
+		err = fmt.Errorf("%w: content is missing: %w", ErrDamaged, err)
+		report(nil, err)
+		return nil, err
 	}
 	if err != nil { // Such as too many open files, which says nothing about the content
-		return nil, fmt.Errorf("failed to open content of %q: %w", record.Name, err)
+		return nil, fmt.Errorf("failed to open content: %w", err)
 	}
 	info, err := file.Stat()
 	if err == nil && info.Size() != record.Size {
-		err = fmt.Errorf("%w: content of %q has %d instead of %d bytes: %s",
-			ErrDamaged, record.Name, info.Size(), record.Size, file.Name())
+		err = fmt.Errorf("%w: content has %d instead of %d bytes: %s", ErrDamaged, info.Size(), record.Size, file.Name())
+		report(file, err)
 	}
 	if err != nil {
 		_ = file.Close()
@@ -59,26 +62,45 @@ func (c *Content) Read(p []byte) (int, error) {
 	}
 	n, err := c.file.Read(p[:min(int64(len(p)), remaining)])
 	if err != nil {
-		if err == io.EOF { // It was cut since it was opened
-			err = ErrDamaged
-		}
-		return 0, c.fail(fmt.Errorf("failed to read content of %q: %w", c.record.Name, err))
+		return 0, c.fail(err)
 	}
 	if c.offset == c.hashed {
 		_, _ = c.hasher.Write(p[:n]) // Never fails
 		c.hashed += int64(n)
 	}
 	c.offset += int64(n)
-	if c.offset == c.record.Size && c.hashed == c.record.Size && Hash(c.hasher.Sum(nil)) != c.record.Hash {
-		return 0, c.fail(fmt.Errorf("%w: content of %q does not match its hash: %s", ErrDamaged, c.record.Name, c.file.Name()))
+	if c.offset == c.record.Size {
+		if err := c.verify(); err != nil {
+			return 0, c.fail(err)
+		}
 	}
 	return n, nil
 }
 
-func (c *Content) fail(err error) error {
-	c.err = err
-	c.report(err)
-	return err
+// verify compares the whole content with its hash. It reads what was not read in
+// order from the beginning once more.
+func (c *Content) verify() error {
+	rest := io.NewSectionReader(c.file, c.hashed, c.record.Size-c.hashed)
+	n, err := io.Copy(c.hasher, rest)
+	if err != nil {
+		return err
+	}
+	c.hashed += n
+	if c.hashed != c.record.Size || Hash(c.hasher.Sum(nil)) != c.record.Hash {
+		return errors.New("it does not match its hash")
+	}
+	return nil
+}
+
+// fail ends the reading. A file that could be opened but not read counts as
+// damaged, too.
+func (c *Content) fail(cause error) error {
+	if errors.Is(cause, io.EOF) { // The file was cut since it was opened
+		cause = io.ErrUnexpectedEOF
+	}
+	c.err = fmt.Errorf("%w: failed to read content: %w: %s", ErrDamaged, cause, c.file.Name())
+	c.report(c.file, c.err)
+	return c.err
 }
 
 // Seek implements io.Seeker.

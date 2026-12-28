@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 // index holds all records in memory. It only contains records that are durable
@@ -18,6 +19,8 @@ type index struct {
 	// but each path follows from the name.
 	damaged map[string]error
 
+	// Contents that a reader found to be damaged. They may not belong to any
+	// object any more.
 	damagedContents map[Hash]error
 }
 
@@ -77,9 +80,16 @@ func (idx *index) find(l layout, name string) (Record, error) {
 	return Record{Name: name, Deleted: true}, nil
 }
 
+// damage returns an error for each damaged record and object, or nil.
 func (idx *index) damage() error {
-	return errors.Join(slices.Concat(
-		slices.Collect(maps.Values(idx.damaged)),
-		slices.Collect(maps.Values(idx.damagedContents)),
-	)...)
+	errs := slices.Collect(maps.Values(idx.damaged))
+	if len(idx.damagedContents) > 0 { // Usually there is no need to look at all records
+		for name, record := range idx.records {
+			if err, ok := idx.damagedContents[record.Hash]; ok && !record.Deleted {
+				errs = append(errs, fmt.Errorf("object %q: %w", name, err))
+			}
+		}
+	}
+	slices.SortFunc(errs, func(a, b error) int { return strings.Compare(a.Error(), b.Error()) })
+	return errors.Join(errs...)
 }

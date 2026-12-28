@@ -36,6 +36,24 @@ type testServer struct {
 	transport http.RoundTripper // Does not follow redirects, which must not happen
 	t         *testing.T
 	data      string
+	logged    *lockedBuffer
+}
+
+type lockedBuffer struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.String()
 }
 
 func newTestServer(t *testing.T, maxObject int64) testServer {
@@ -46,11 +64,12 @@ func newTestServer(t *testing.T, maxObject int64) testServer {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
+	logged := new(lockedBuffer)
 	server := httptest.NewServer(New(s, Config{
-		Key: testKey, MaxObject: maxObject, StallTimeout: testStallTimeout, Logger: log.New(io.Discard, "", 0),
+		Key: testKey, MaxObject: maxObject, StallTimeout: testStallTimeout, Logger: log.New(logged, "", 0),
 	}))
 	t.Cleanup(server.Close)
-	return testServer{Server: server, transport: server.Client().Transport, t: t, data: data}
+	return testServer{Server: server, transport: server.Client().Transport, t: t, data: data, logged: logged}
 }
 
 type answer struct {

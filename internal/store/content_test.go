@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/iotest"
 )
@@ -94,8 +95,88 @@ func TestContentReadsAndSeeks(t *testing.T) {
 	}
 }
 
-// Reading a part and then everything must still find damage.
-func TestDamageIsFoundAfterSeeking(t *testing.T) {
+// readParts reads the content in the given order of offsets, each up to the next
+// higher one, as a client with several requests does.
+func readParts(s *Store, name string, size int64, offsets ...int64) (complete bool, err error) {
+	for _, offset := range offsets {
+		end := size
+		for _, other := range offsets {
+			if other > offset {
+				end = min(end, other)
+			}
+		}
+		object, err := s.Get(name)
+		if err != nil {
+			return false, err
+		}
+		_, err = object.Content.Seek(offset, io.SeekStart)
+		if err == nil {
+			_, err = io.CopyN(io.Discard, object.Content, end-offset)
+		}
+		_ = object.Content.Close()
+		if err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func TestDamagedContentIsNeverCompleteInParts(t *testing.T) {
+	const size = 100_000
+	for name, offsets := range map[string][]int64{
+		"continued":           {0, 90_000},
+		"last byte alone":     {0, size - 1},
+		"from the end":        {size - 1, 50_000, 0},
+		"in parallel, mixed":  {50_000, 0, 75_000, 25_000},
+		"overlapping nothing": {0},
+	} {
+		s, _ := openTemp(t)
+		record := mustPut(t, s, "a", strings.Repeat("x", size))
+		if complete, err := readParts(s, "a", size, offsets...); !complete {
+			t.Errorf("%s: intact content: %v", name, err)
+		}
+		damageBlob(t, s, record.Hash, damages["first byte"])
+		if complete, err := readParts(s, "a", size, offsets...); complete || !errors.Is(err, ErrDamaged) {
+			t.Errorf("%s: complete %v, %v", name, complete, err)
+		}
+	}
+}
+
+func TestDamageIsAttributedToObjects(t *testing.T) {
+	s, _ := openTemp(t)
+	hash := mustPut(t, s, "a", "content").Hash
+	mustPut(t, s, "b", "content")
+	mustPut(t, s, "c", "intact")
+	damageBlob(t, s, hash, damages["first byte"])
+	if _, err := read(s, "a"); !errors.Is(err, ErrDamaged) {
+		t.Fatal(err)
+	}
+	check := func(step string, names ...string) {
+		t.Helper()
+		var lines []string
+		if err := s.Damage(); err != nil {
+			lines = strings.Split(err.Error(), "\n")
+		}
+		if len(lines) != len(names) {
+			t.Errorf("%s: got %q, want lines for %q", step, lines, names)
+			return
+		}
+		for i, name := range names {
+			if !strings.Contains(lines[i], `"`+name+`"`) {
+				t.Errorf("%s: got %q, want %q", step, lines[i], name)
+			}
+		}
+	}
+	check("read by one name", "a", "b")
+	mustPut(t, s, "a", "other")
+	check("one replaced", "b")
+	if err := s.Delete("b", Condition{}); err != nil {
+		t.Fatal(err)
+	}
+	check("the other deleted")
+}
+
+func TestLateReaderDoesNotReportRepairedContent(t *testing.T) {
 	s, _ := openTemp(t)
 	record := mustPut(t, s, "a", "content")
 	damageBlob(t, s, record.Hash, damages["first byte"])
@@ -104,12 +185,47 @@ func TestDamageIsFoundAfterSeeking(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = object.Content.Close() }()
-	if _, err := io.CopyN(io.Discard, object.Content, 3); err != nil {
+	mustPut(t, s, "a", "content")
+	if _, err := io.ReadAll(object.Content); !errors.Is(err, ErrDamaged) {
+		t.Errorf("the damaged file reads without an error: %v", err)
+	}
+	if err := s.Damage(); err != nil {
+		t.Errorf("Damage returns %v after the repair", err)
+	}
+}
+
+func TestRepairCountsEvenIfTheRecordCannotBeWritten(t *testing.T) {
+	d := newCrashDisk(t.TempDir())
+	s := mustOpen(t, d)
+	record := mustPut(t, s, "a", "content")
+	damageBlob(t, s, record.Hash, damages["first byte"])
+	if _, err := read(s, "a"); !errors.Is(err, ErrDamaged) {
 		t.Fatal(err)
 	}
-	if _, err := object.Content.Seek(0, io.SeekStart); err != nil {
+	renamed := false
+	d.fail = func(int) error {
+		if renamed {
+			return syscall.ENOSPC
+		}
+		renamed = d.steps[len(d.steps)-1] == "sync folder "+blobsName
+		return nil
+	}
+	if _, _, err := s.Put(PutRequest{Name: "a", Body: strings.NewReader("content")}); !errors.Is(err, ErrNoSpace) {
+		t.Fatalf("got %v, want ErrNoSpace", err)
+	}
+	if got, err := read(s, "a"); got != "content" || err != nil || s.Damage() != nil {
+		t.Errorf("read %q, %v, Damage returns %v", got, err, s.Damage())
+	}
+}
+
+func TestReadErrorCountsAsDamage(t *testing.T) {
+	s, _ := openTemp(t)
+	mustPut(t, s, "a", "content")
+	object, err := s.Get("a")
+	if err != nil {
 		t.Fatal(err)
 	}
+	_ = object.Content.file.Close() // The nearest thing to a broken disk
 	if _, err := io.ReadAll(object.Content); !errors.Is(err, ErrDamaged) {
 		t.Errorf("got %v, want ErrDamaged", err)
 	}

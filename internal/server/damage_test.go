@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,13 +62,44 @@ func TestDamagedContentIsNotDelivered(t *testing.T) {
 			"range of all":       {"Range", "bytes=0-"},
 			"range to the end":   {"Range", fmt.Sprintf("bytes=0-%d", size-1)},
 			"outdated condition": {"Range", "bytes=0-0", "If-Range", etagOfFirst},
-			"several ranges":     {"Range", "bytes=0-0,1-"},
+			"several ranges":     {"Range", "bytes=1-,0-0"},
 		}
 		for name, headers := range whole {
 			if status, received, err := s.receive(headers...); err == nil || received >= int64(size) {
 				t.Errorf("%d bytes, %s: received %d bytes with status %d", size, name, received, status)
 			}
 		}
+	}
+}
+
+// Clients like wget do this on their own after a broken connection.
+func TestContinuedDownloadOfDamagedContentFails(t *testing.T) {
+	const size = 1 << 20
+	s := newTestServer(t, size)
+	s.put("a", strings.Repeat("x", size)).expect(t, "put", http.StatusCreated)
+	s.damage()
+	_, received, err := s.receive()
+	for range 3 {
+		if err == nil {
+			t.Fatal("the download is complete")
+		}
+		var more int64
+		_, more, err = s.receive("Range", fmt.Sprintf("bytes=%d-", received))
+		received += more
+	}
+	if received >= size {
+		t.Errorf("received %d of %d bytes", received, size)
+	}
+	if logged := s.logged.String(); strings.Count(logged, "does not match its hash") != 4 {
+		t.Errorf("logged %q", logged)
+	}
+}
+
+func TestSeveralRangesGetTheWholeObject(t *testing.T) {
+	s := newTestServer(t, 1000)
+	s.put("a", "first").expect(t, "put", http.StatusCreated)
+	if got := s.get("a", "Range", "bytes=1-,0-0"); got.status != http.StatusOK || got.body != "first" {
+		t.Errorf("got status %d, %q", got.status, got.body)
 	}
 }
 
@@ -141,12 +171,23 @@ func TestBehindNginx(t *testing.T) {
 // returns the way to it. It listens on a socket, because a port could be taken.
 func startNginx(t *testing.T, path, upstream, buffering string) http.RoundTripper {
 	t.Helper()
-	target, err := url.Parse(upstream)
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "socket")
+	readme, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	socket := filepath.Join(dir, "socket")
+	_, location, _ := strings.Cut(string(readme), "```nginx\n")
+	location, _, _ = strings.Cut(location, "```")
+	for old, replacement := range map[string]string{
+		"http://127.0.0.1:8090;": upstream + ";",
+		"proxy_buffering off;":   "proxy_buffering " + buffering + ";",
+	} {
+		if !strings.Contains(location, old) {
+			t.Fatalf("the nginx settings in the README do not contain %q", old)
+		}
+		location = strings.Replace(location, old, replacement, 1)
+	}
 	config := fmt.Sprintf(`
 daemon off;
 master_process off;
@@ -162,16 +203,10 @@ http {
 	scgi_temp_path %[1]s/scgi;
 	server {
 		listen unix:%[2]s;
-		location / {
-			proxy_pass http://%[3]s;
-			proxy_http_version 1.1;
-			proxy_request_buffering off;
-			proxy_buffering %[4]s;
-			client_max_body_size 0;
-		}
+		%[3]s
 	}
 }
-`, dir, socket, target.Host, buffering)
+`, dir, socket, location)
 	file := filepath.Join(dir, "nginx.conf")
 	if err := os.WriteFile(file, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
