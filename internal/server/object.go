@@ -33,9 +33,13 @@ func (s *server) serveObject(w http.ResponseWriter, r *http.Request, name string
 	case http.MethodDelete:
 		s.deleteObject(w, r, name)
 	default:
-		w.Header().Set("Allow", "GET, HEAD, PUT, DELETE")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		s.answerError(w, r, methodNotAllowed(w, "GET, HEAD, PUT, DELETE"))
 	}
+}
+
+func methodNotAllowed(w http.ResponseWriter, allowed string) error {
+	w.Header().Set("Allow", allowed)
+	return &requestError{http.StatusMethodNotAllowed, "method not allowed"}
 }
 
 func (s *server) getObject(w http.ResponseWriter, r *http.Request, name string) {

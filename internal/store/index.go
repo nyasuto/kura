@@ -15,6 +15,11 @@ import (
 type index struct {
 	records map[string]Record // By name; deleted objects too
 
+	// Names of the objects that are not deleted, in the order of their bytes.
+	// Adding one moves the names behind it, which takes far less time than the
+	// syncs that every change needs, even with a million names.
+	names []string
+
 	// Record files that cannot be read, by path. The names in them are unknown,
 	// but each path follows from the name.
 	damaged map[string]error
@@ -26,11 +31,8 @@ type index struct {
 
 // loadIndex reads all record files.
 func loadIndex(l layout) (*index, error) {
-	idx := &index{
-		records:         make(map[string]Record),
-		damaged:         make(map[string]error),
-		damagedContents: make(map[Hash]error),
-	}
+	var records []Record
+	damaged := make(map[string]error)
 	for _, folder := range l.folders(namesName) {
 		entries, err := os.ReadDir(folder)
 		if err != nil {
@@ -40,18 +42,61 @@ func loadIndex(l layout) (*index, error) {
 			path := filepath.Join(folder, entry.Name())
 			record, err := readRecord(l, path)
 			if err != nil {
-				idx.damaged[path] = err
+				damaged[path] = err
 				continue
 			}
-			idx.set(record)
+			records = append(records, record)
 		}
 	}
-	return idx, nil
+	return newIndex(records, damaged), nil
 }
 
-// set adds the record or replaces the previous one of the same name. All changes
-// go through here.
-func (idx *index) set(record Record) { idx.records[record.Name] = record }
+func newIndex(records []Record, damaged map[string]error) *index {
+	idx := &index{
+		records:         make(map[string]Record, len(records)),
+		damaged:         damaged,
+		damagedContents: make(map[Hash]error),
+	}
+	for _, record := range records {
+		idx.records[record.Name] = record
+		if !record.Deleted {
+			idx.names = append(idx.names, record.Name)
+		}
+	}
+	slices.Sort(idx.names)
+	return idx
+}
+
+// set adds the record or replaces the previous one of the same name.
+func (idx *index) set(record Record) {
+	idx.records[record.Name] = record
+	position, listed := slices.BinarySearch(idx.names, record.Name)
+	switch {
+	case !listed && !record.Deleted:
+		idx.names = slices.Insert(idx.names, position, record.Name)
+	case listed && record.Deleted:
+		idx.names = slices.Delete(idx.names, position, position+1)
+	}
+}
+
+// list returns the records of the first objects whose names start with prefix and
+// come after the name after, up to limit, and whether there are more.
+func (idx *index) list(prefix, after string, limit int) (records []Record, more bool) {
+	position, found := slices.BinarySearch(idx.names, max(prefix, after))
+	if found && after >= prefix {
+		position++
+	}
+	for _, name := range idx.names[position:] {
+		if !strings.HasPrefix(name, prefix) {
+			break
+		}
+		if len(records) == limit {
+			return records, true
+		}
+		records = append(records, idx.records[name])
+	}
+	return records, false
+}
 
 func readRecord(l layout, path string) (Record, error) {
 	data, err := os.ReadFile(path)

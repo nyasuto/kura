@@ -410,7 +410,7 @@ func (s testServer) dial() net.Conn {
 
 func TestOtherPathsAndMethods(t *testing.T) {
 	s := newTestServer(t, 1000)
-	for _, path := range []string{"/", "/v1/objects", "/v1", "/v2/objects/a", "//v1/objects/a", "/x/../v1/objects/a"} {
+	for _, path := range []string{"/", "/v1", "/v2/objects/a", "//v1/objects/a", "/x/../v1/objects/a"} {
 		s.do(http.MethodPut, path, nil).expect(t, path, http.StatusNotFound)
 	}
 	got := s.do(http.MethodPost, objectsPath+"a", nil)
