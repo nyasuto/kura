@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -62,7 +63,7 @@ func TestDamagedContentNeverReadsCompletely(t *testing.T) {
 func TestContentThatShrinksWhileReading(t *testing.T) {
 	s, _ := openTemp(t)
 	record := mustPut(t, s, "a", "content")
-	object, err := s.Get("a")
+	object, err := s.Get(t.Context(), "a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +83,7 @@ func TestContentReadsAndSeeks(t *testing.T) {
 	s, _ := openTemp(t)
 	want := bytes.Repeat([]byte("0123456789"), 100)
 	mustPut(t, s, "a", string(want))
-	object, err := s.Get("a")
+	object, err := s.Get(t.Context(), "a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +106,7 @@ func readParts(s *Store, name string, size int64, offsets ...int64) (complete bo
 				end = min(end, other)
 			}
 		}
-		object, err := s.Get(name)
+		object, err := s.Get(context.Background(), name)
 		if err != nil {
 			return false, err
 		}
@@ -180,7 +181,7 @@ func TestLateReaderDoesNotReportRepairedContent(t *testing.T) {
 	s, _ := openTemp(t)
 	record := mustPut(t, s, "a", "content")
 	damageBlob(t, s, record.Hash, damages["first byte"])
-	object, err := s.Get("a")
+	object, err := s.Get(t.Context(), "a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,12 +222,53 @@ func TestRepairCountsEvenIfTheRecordCannotBeWritten(t *testing.T) {
 func TestReadErrorCountsAsDamage(t *testing.T) {
 	s, _ := openTemp(t)
 	mustPut(t, s, "a", "content")
-	object, err := s.Get("a")
+	object, err := s.Get(t.Context(), "a")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = object.Content.file.Close() // The nearest thing to a broken disk
 	if _, err := io.ReadAll(object.Content); !errors.Is(err, ErrDamaged) {
 		t.Errorf("got %v, want ErrDamaged", err)
+	}
+}
+
+// endingContext is done after its error was looked at a few times.
+type endingContext struct {
+	context.Context
+	looks int
+}
+
+func (c *endingContext) Err() error {
+	if c.looks--; c.looks < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestReadingEndsWithTheContext(t *testing.T) {
+	s, _ := openTemp(t)
+	mustPut(t, s, "a", strings.Repeat("x", 100_000))
+	for name, tt := range map[string]struct {
+		offset int64
+		looks  int
+	}{
+		"while reading":   {0, 0},
+		"while verifying": {99_999, 1}, // The first look belongs to the last byte
+	} {
+		object, err := s.Get(&endingContext{t.Context(), tt.looks}, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := object.Content.Seek(tt.offset, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+		n, err := object.Content.Read(make([]byte, 10))
+		if n != 0 || !errors.Is(err, context.Canceled) || errors.Is(err, ErrDamaged) || object.Content.Err() == nil {
+			t.Errorf("%s: read %d bytes, %v", name, n, err)
+		}
+		_ = object.Content.Close()
+	}
+	if err := s.Damage(); err != nil {
+		t.Errorf("Damage returns %v", err)
 	}
 }

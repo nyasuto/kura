@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -18,9 +19,10 @@ import (
 //
 // Parts without the last byte are not checked.
 type Content struct {
+	ctx    context.Context // Ends the reading, which can take long after the caller is gone
 	file   *os.File
 	record Record
-	report func(*os.File, error) // Called with every error
+	report func(*os.File, error) // Called when the content is damaged
 
 	offset int64
 	hasher hash.Hash // Of the first hashed bytes
@@ -29,7 +31,7 @@ type Content struct {
 }
 
 // openContent opens the blob that the record points to.
-func openContent(l layout, record Record, report func(*os.File, error)) (*Content, error) {
+func openContent(ctx context.Context, l layout, record Record, report func(*os.File, error)) (*Content, error) {
 	file, err := os.Open(l.blob(record.Hash))
 	if errors.Is(err, fs.ErrNotExist) {
 		err = fmt.Errorf("%w: content is missing: %w", ErrDamaged, err)
@@ -48,7 +50,7 @@ func openContent(l layout, record Record, report func(*os.File, error)) (*Conten
 		_ = file.Close()
 		return nil, err
 	}
-	return &Content{file: file, record: record, report: report, hasher: sha256.New()}, nil
+	return &Content{ctx: ctx, file: file, record: record, report: report, hasher: sha256.New()}, nil
 }
 
 // Read implements io.Reader.
@@ -60,7 +62,7 @@ func (c *Content) Read(p []byte) (int, error) {
 	if remaining <= 0 {
 		return 0, io.EOF
 	}
-	n, err := c.file.Read(p[:min(int64(len(p)), remaining)])
+	n, err := contextReader{c.ctx, c.file}.Read(p[:min(int64(len(p)), remaining)])
 	if err != nil {
 		return 0, c.fail(err)
 	}
@@ -81,7 +83,7 @@ func (c *Content) Read(p []byte) (int, error) {
 // order from the beginning once more.
 func (c *Content) verify() error {
 	rest := io.NewSectionReader(c.file, c.hashed, c.record.Size-c.hashed)
-	n, err := io.Copy(c.hasher, rest)
+	n, err := io.Copy(c.hasher, contextReader{c.ctx, rest})
 	if err != nil {
 		return err
 	}
@@ -95,12 +97,29 @@ func (c *Content) verify() error {
 // fail ends the reading. A file that could be opened but not read counts as
 // damaged, too.
 func (c *Content) fail(cause error) error {
+	if err := c.ctx.Err(); err != nil { // This says nothing about the content
+		c.err = err
+		return err
+	}
 	if errors.Is(cause, io.EOF) { // The file was cut since it was opened
 		cause = io.ErrUnexpectedEOF
 	}
 	c.err = fmt.Errorf("%w: failed to read content: %w: %s", ErrDamaged, cause, c.file.Name())
 	c.report(c.file, c.err)
 	return c.err
+}
+
+// contextReader reads until ctx is done.
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
 }
 
 // Seek implements io.Seeker.

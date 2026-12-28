@@ -98,6 +98,7 @@ location / {
     proxy_request_buffering off;        # 大きな荷物を溜め込まずに流す
     proxy_buffering off;
     client_max_body_size 0;             # 大きさは kura が -max-object で調べる
+    proxy_read_timeout 600s;            # 途中からの受け取りは、全体を確かめる間、何も届かない
 }
 ```
 
