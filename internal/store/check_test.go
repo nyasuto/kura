@@ -285,6 +285,9 @@ func TestDamagedRecordsAreRemembered(t *testing.T) {
 	repair()
 	expect(s, "repaired by hand", 1, 1)
 	mustPut(t, s, "b", "y")
+	if err := s.Damage(); err != nil {
+		t.Errorf("after storing the object again: %v", err)
+	}
 	expect(s, "stored again", 0, 0)
 
 	repair = damage("a")
