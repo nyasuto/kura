@@ -21,11 +21,27 @@ func TestStopWaitsForTasks(t *testing.T) {
 	}
 }
 
-func TestEveryStartsAtOnce(t *testing.T) {
+func TestNowAndEveryStartsAtOnce(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), testTimeout)
 	defer stop()
-	every(time.Hour, func(context.Context) { stop() })(ctx)
+	nowAndEvery(time.Hour, func(context.Context) { stop() })(ctx)
 	if ctx.Err() != context.Canceled {
 		t.Error("nothing was done within", testTimeout)
+	}
+}
+
+func TestEveryWaitsFirst(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	const interval = 20 * time.Millisecond
+	start := time.Now()
+	calls := 0
+	every(interval, func(context.Context) {
+		if calls++; calls == 2 {
+			stop()
+		}
+	})(ctx)
+	if passed := time.Since(start); calls != 2 || passed < 2*interval {
+		t.Errorf("%d calls after %v", calls, passed)
 	}
 }

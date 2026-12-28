@@ -27,10 +27,10 @@ func TestParseServeConfig(t *testing.T) {
 		args []string
 		want serveConfig
 	}{
-		{"defaults", nil, serveConfig{addr: "127.0.0.1:8090", maxObject: 1 << 30, checkInterval: 24 * time.Hour}},
-		{"all interfaces", []string{"-addr", ":9000"}, serveConfig{addr: ":9000", maxObject: 1 << 30, checkInterval: 24 * time.Hour}},
-		{"numbers", []string{"-max-object", "10", "-check-interval", "1m"},
-			serveConfig{addr: "127.0.0.1:8090", maxObject: 10, checkInterval: time.Minute}},
+		{"defaults", nil, serveConfig{addr: "127.0.0.1:8090", maxObject: 1 << 30, checkInterval: 24 * time.Hour, sweepInterval: time.Hour}},
+		{"all interfaces", []string{"-addr", ":9000"}, serveConfig{addr: ":9000", maxObject: 1 << 30, checkInterval: 24 * time.Hour, sweepInterval: time.Hour}},
+		{"numbers", []string{"-max-object", "10", "-check-interval", "1m", "-sweep-interval", "1s"},
+			serveConfig{addr: "127.0.0.1:8090", maxObject: 10, checkInterval: time.Minute, sweepInterval: time.Second}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -66,6 +66,7 @@ func TestParseServeConfigRefuses(t *testing.T) {
 		{"address with bad port", []string{"-data", data, "-key-file", key, "-addr", ":99999"}, "invalid port", true},
 		{"no room for objects", []string{"-data", data, "-key-file", key, "-max-object", "0"}, "must be positive", true},
 		{"no time between checks", []string{"-data", data, "-key-file", key, "-check-interval", "0"}, "must be positive", true},
+		{"no time between sweeps", []string{"-data", data, "-key-file", key, "-sweep-interval", "-1s"}, "must be positive", true},
 		{"missing key file", []string{"-data", data, "-key-file", missing}, "failed to read key file", false},
 	}
 	for _, tt := range tests {

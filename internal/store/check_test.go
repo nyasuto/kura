@@ -403,7 +403,7 @@ func TestCheckGoesOnAfterProblems(t *testing.T) {
 	}
 	// The last put of shared has repaired it
 	damageBlob(t, s, s.index.records["shared 0"].Hash, damages["first byte"])
-	if report, problems := check(t, s.Check); report.ContentProblems != 20 {
+	if report, problems := check(t, s.Check); report.ContentProblems != 30 { // Links are no contents, either
 		t.Errorf("got problems %q", problems)
 	}
 }

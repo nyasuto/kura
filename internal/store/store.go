@@ -247,17 +247,21 @@ func (s *Store) Get(ctx context.Context, name string) (*Object, error) {
 		return nil, err
 	}
 	record, err := s.expect(name, Condition{})
+	for err == nil && !record.Deleted {
+		content, openErr := s.openContent(ctx, record)
+		if openErr == nil {
+			return &Object{Record: record, Content: content}, nil
+		}
+		// The content is swept soon after the object is replaced or deleted
+		opened := record
+		if record, err = s.expect(name, Condition{}); err == nil && record == opened {
+			return nil, openErr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	if record.Deleted {
-		return nil, ErrNotFound
-	}
-	content, err := s.openContent(ctx, record)
-	if err != nil {
-		return nil, err
-	}
-	return &Object{Record: record, Content: content}, nil
+	return nil, ErrNotFound
 }
 
 // openContent opens the content of the record so that damage is noted.
@@ -300,7 +304,9 @@ func (s *Store) noteDamage(hash Hash, file *os.File, cause error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.index.damagedContents[hash] = cause
+	if s.index.contents[hash] > 0 { // Otherwise it may have been swept
+		s.index.damagedContents[hash] = cause
+	}
 }
 
 func isSameFile(file *os.File, info fs.FileInfo) bool {

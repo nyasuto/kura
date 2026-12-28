@@ -50,6 +50,13 @@ func hashPath(parent string, hash Hash) string {
 	return filepath.Join(parent, text[:2], text)
 }
 
+// parseBlob returns the hash in the path of a content. It reports false for
+// anything that the store does not make in blobs.
+func (l layout) parseBlob(path string, entry fs.DirEntry) (Hash, bool) {
+	hash, err := ParseHash(entry.Name())
+	return hash, err == nil && l.blob(hash) == path && entry.Type().IsRegular()
+}
+
 // folders returns the folders that files are renamed into, in blobs or names.
 func (l layout) folders(parent string) []string {
 	folders := make([]string, 0, 256)

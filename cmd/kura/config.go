@@ -16,6 +16,7 @@ const (
 	defaultMaxObject = 1 << 30
 
 	defaultCheckInterval = 24 * time.Hour
+	defaultSweepInterval = time.Hour
 
 	maxKeyFile = 4096
 )
@@ -27,6 +28,7 @@ type serveConfig struct {
 	maxObject int64  // Size limit of one object in bytes
 
 	checkInterval time.Duration
+	sweepInterval time.Duration
 }
 
 // parseServeConfig reads the options of "kura serve" and the files they name.
@@ -42,6 +44,8 @@ func parseServeConfig(args []string, help io.Writer) (serveConfig, error) {
 	flags.Int64Var(&config.maxObject, "max-object", defaultMaxObject, "size limit of one object in bytes")
 	flags.DurationVar(&config.checkInterval, "check-interval", defaultCheckInterval,
 		"time from one check of all objects to the next; the first one runs at the start")
+	flags.DurationVar(&config.sweepInterval, "sweep-interval", defaultSweepInterval,
+		"time from the start to the first removal of unused contents, and from one to the next")
 
 	if err := parseFlags(flags, args, help); err != nil {
 		return serveConfig{}, err
@@ -54,6 +58,9 @@ func parseServeConfig(args []string, help io.Writer) (serveConfig, error) {
 	}
 	if config.checkInterval <= 0 {
 		return serveConfig{}, usageError{fmt.Errorf("-check-interval must be positive: %v", config.checkInterval)}
+	}
+	if config.sweepInterval <= 0 {
+		return serveConfig{}, usageError{fmt.Errorf("-sweep-interval must be positive: %v", config.sweepInterval)}
 	}
 	if _, port, err := net.SplitHostPort(config.addr); err != nil {
 		return serveConfig{}, usageError{fmt.Errorf("invalid -addr: %w", err)}
