@@ -1,0 +1,74 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// index holds all records in memory. It only contains records that are durable
+// on disk. It is not safe for concurrent use.
+type index struct {
+	records map[string]Record // By name; deleted objects too
+
+	// Record files that cannot be read, by path. The names in them are unknown,
+	// but each path follows from the name.
+	damaged map[string]error
+}
+
+// loadIndex reads all record files.
+func loadIndex(l layout) (*index, error) {
+	idx := &index{records: make(map[string]Record), damaged: make(map[string]error)}
+	for _, folder := range l.folders(namesName) {
+		entries, err := os.ReadDir(folder)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list records: %w", err)
+		}
+		for _, entry := range entries {
+			path := filepath.Join(folder, entry.Name())
+			record, err := readRecord(l, path)
+			if err != nil {
+				idx.damaged[path] = err
+				continue
+			}
+			idx.records[record.Name] = record
+		}
+	}
+	return idx, nil
+}
+
+func readRecord(l layout, path string) (Record, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Record{}, fmt.Errorf("failed to read record: %w", err)
+	}
+	record, err := decodeRecord(data)
+	if err != nil {
+		return Record{}, fmt.Errorf("damaged record %s: %w", path, err)
+	}
+	if l.record(record.Name) != path {
+		return Record{}, fmt.Errorf("damaged record %s: it belongs to another name, %q", path, record.Name)
+	}
+	return record, nil
+}
+
+// find returns the latest record of the name, which may be that of a deleted
+// object. Without a record it returns one with version 0 that counts as deleted.
+func (idx *index) find(l layout, name string) (Record, error) {
+	if record, ok := idx.records[name]; ok {
+		return record, nil
+	}
+	if err, ok := idx.damaged[l.record(name)]; ok {
+		return Record{}, fmt.Errorf("%w: %w", ErrDamaged, err)
+	}
+	return Record{Name: name, Deleted: true}, nil
+}
+
+func (idx *index) damage() error {
+	errs := make([]error, 0, len(idx.damaged))
+	for _, err := range idx.damaged {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
