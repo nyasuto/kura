@@ -113,22 +113,20 @@ func (l layout) checkNew() error {
 			return nil
 		case (top == blobsName || top == namesName || relative == tmpName) && entry.IsDir():
 			return nil
-		case top == tmpName && isUnfinishedFormat(path, entry):
+		case top == tmpName && isUnfinishedFormat(entry):
 			return nil
 		}
 		return fmt.Errorf("not a kura data directory: %s has no %s file, but contains %s", l.dir, formatName, relative)
 	})
 }
 
-// isUnfinishedFormat reports whether the file can be what initialize had written
-// of the format file when it was interrupted.
-func isUnfinishedFormat(path string, entry fs.DirEntry) bool {
+// isUnfinishedFormat reports whether an entry of tmp can be the format file that
+// initialize had not finished. It does not look at the content, which can be
+// anything after a power cut.
+func isUnfinishedFormat(entry fs.DirEntry) bool {
 	info, err := entry.Info()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > int64(len(currentFormat)) {
-		return false
-	}
-	data, err := os.ReadFile(path)
-	return err == nil && strings.HasPrefix(currentFormat, string(data))
+	return err == nil && info.Mode().IsRegular() && info.Size() <= int64(len(currentFormat)) &&
+		strings.Trim(entry.Name(), "0123456789") == ""
 }
 
 // initialize creates the folders and then the format file, which marks the
@@ -161,6 +159,10 @@ func (l layout) initialize(d disk) error {
 
 // clearTemp removes what was unfinished when the last process ended.
 func (l layout) clearTemp(d disk) error {
+	// The files behind a symbolic link would not be ours to remove
+	if info, err := os.Lstat(l.tmp()); err != nil || !info.IsDir() {
+		return fmt.Errorf("not a folder: %s", l.tmp())
+	}
 	entries, err := os.ReadDir(l.tmp())
 	if err != nil {
 		return fmt.Errorf("failed to look for unfinished files: %w", err)

@@ -347,6 +347,31 @@ func TestOnlyOneStorePerDirectory(t *testing.T) {
 	mustReopen(t, dir)
 }
 
+func TestOpenDoesNotClearLinkedFolder(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing store %v", existing), func(t *testing.T) {
+			dir, elsewhere := t.TempDir(), t.TempDir()
+			if existing {
+				_ = mustReopen(t, dir).Close()
+				if err := os.Remove(filepath.Join(dir, "tmp")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			file := filepath.Join(elsewhere, "1")
+			if err := errors.Join(os.WriteFile(file, nil, 0o600), os.Symlink(elsewhere, filepath.Join(dir, "tmp"))); err != nil {
+				t.Fatal(err)
+			}
+			if s, err := open(dir, unsyncedDisk{}); err == nil {
+				_ = s.Close()
+				t.Error("not refused")
+			}
+			if _, err := os.Stat(file); err != nil {
+				t.Errorf("a file outside of the data directory is gone: %v", err)
+			}
+		})
+	}
+}
+
 func TestOpenRefuses(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -357,15 +382,14 @@ func TestOpenRefuses(t *testing.T) {
 		{"foreign file", func(dir string) error {
 			return os.WriteFile(filepath.Join(dir, "notes.txt"), nil, 0o600)
 		}, "contains notes.txt"},
-		{"foreign tmp", func(dir string) error {
-			if err := os.Mkdir(filepath.Join(dir, "tmp"), 0o700); err != nil {
-				return err
-			}
-			return os.WriteFile(filepath.Join(dir, "tmp", "1"), []byte("my notes"), 0o600)
+		{"foreign file in tmp", func(dir string) error {
+			return errors.Join(os.Mkdir(filepath.Join(dir, "tmp"), 0o700),
+				os.WriteFile(filepath.Join(dir, "tmp", "1"), []byte("my notes"), 0o600))
 		}, "contains tmp/1"},
-		{"tmp is a link", func(dir string) error {
-			return os.Symlink(os.TempDir(), filepath.Join(dir, "tmp"))
-		}, "contains tmp"},
+		{"small foreign file in tmp", func(dir string) error {
+			return errors.Join(os.Mkdir(filepath.Join(dir, "tmp"), 0o700),
+				os.WriteFile(filepath.Join(dir, "tmp", ".keep"), nil, 0o600))
+		}, "contains tmp/.keep"},
 		{"records without format", func(dir string) error {
 			if err := os.MkdirAll(filepath.Join(dir, "names", "3f"), 0o700); err != nil {
 				return err
