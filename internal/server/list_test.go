@@ -38,7 +38,7 @@ func TestList(t *testing.T) {
 
 	var got []string
 	after := ""
-	for {
+	for range names {
 		page := s.list("prefix=folder/&limit=1&after=" + url.QueryEscape(after))
 		if len(page.Objects) != 1 {
 			t.Fatalf("got page %+v", page)
@@ -68,6 +68,7 @@ func TestListRefuses(t *testing.T) {
 	} {
 		s.do(http.MethodGet, listPath+"?"+query, nil).expect(t, query, http.StatusBadRequest)
 	}
+	s.do(http.MethodHead, listPath, nil).expect(t, "HEAD", http.StatusOK)
 	got := s.do(http.MethodPut, listPath, strings.NewReader("x"))
 	got.expect(t, "PUT", http.StatusMethodNotAllowed)
 	if got.header.Get("Allow") != "GET, HEAD" {

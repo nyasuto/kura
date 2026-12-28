@@ -18,8 +18,8 @@ type listAnswer struct {
 	// Next is the value of the parameter after for the next page. It is missing on
 	// the last page.
 	Next string `json:"next,omitempty"`
-	// Unreadable is the number of damaged records, whose objects are missing in
-	// the list.
+	// Unreadable is the number of damaged records in the whole store. Their names
+	// are unknown, so that objects may be missing in any list.
 	Unreadable int `json:"unreadable,omitempty"`
 }
 

@@ -70,7 +70,7 @@ curl -f -H @auth -X DELETE "$url/album/photo.jpg"                       # 消す
 
 | 断るとき | 状態コード |
 |---|---|
-| 名前やヘッダーが使えない、中身が途中で切れた、`Content-Digest` と違う | 400 |
+| 名前、ヘッダー、一覧の指定が使えない(`limit` が範囲の外、知らない指定など)、中身が途中で切れた、`Content-Digest` と違う | 400 |
 | 鍵がない、違う | 401 |
 | 1 分のあいだ、中身が少しも届かない | 408 |
 | 中身の長さが分からない(`Content-Length` もチャンク送信もない) | 411 |
@@ -92,7 +92,7 @@ curl -f -H @auth -X DELETE "$url/album/photo.jpg"                       # 消す
 ### 一覧
 
 ```bash
-curl -f -H @auth 'http://127.0.0.1:8090/v1/objects?prefix=album/&limit=2'
+curl -f -H @auth -G --data-urlencode 'prefix=album/' -d limit=2 http://127.0.0.1:8090/v1/objects
 ```
 
 ```json
@@ -113,7 +113,8 @@ curl -f -H @auth 'http://127.0.0.1:8090/v1/objects?prefix=album/&limit=2'
 
 - 名前のバイト順に並ぶ。`next` がなければ、そこで終わり。
 - ページをめくる間に預けたり消したりした荷物は、出ることも出ないこともある。最初から最後まであった荷物は、必ず 1 回だけ出る。
-- `unreadable` が付いていたら、読めない札がその数だけある。その荷物は一覧から抜けている。
+- **`prefix` と `after` の値は、URL の問い合わせの値として符号化する**(Go なら `url.QueryEscape`)。`+` は `%2B`、`&` は `%26`、`%` は `%25` になる。そのまま書くと別の文字に読まれ、空の一覧が返ったり、同じページが繰り返されたりする。
+- `unreadable` が付いていたら、読めない札が保管庫全体でその数だけあり、一覧から抜けた荷物があるかもしれない。どのページでも同じ数で、名前が分からないので、`prefix` の外の荷物や、消した荷物の札も数えている。
 
 ### nginx の後ろに置く
 

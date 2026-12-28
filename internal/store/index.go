@@ -12,12 +12,15 @@ import (
 
 // index holds all records in memory. It only contains records that are durable
 // on disk. It is not safe for concurrent use.
+//
+// What follows from the records is set up by newIndex and updated by set.
 type index struct {
 	records map[string]Record // By name; deleted objects too
 
 	// Names of the objects that are not deleted, in the order of their bytes.
-	// Adding one moves the names behind it, which takes far less time than the
-	// syncs that every change needs, even with a million names.
+	// Adding one moves the names behind it. With 100,000 names that takes far less
+	// time than the syncs that every change needs. With a million it takes some
+	// milliseconds, in which readers wait, too; many more would need a tree.
 	names []string
 
 	// Record files that cannot be read, by path. The names in them are unknown,

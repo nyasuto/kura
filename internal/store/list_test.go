@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -25,12 +26,15 @@ func listAll(t *testing.T, s *Store, prefix string, limit int) []string {
 			t.Fatalf("page of %d records with limit %d, more: %v", len(page.Records), limit, page.More)
 		}
 		for _, record := range page.Records {
+			if record.Name <= after {
+				t.Fatalf("got %q after %q", record.Name, after)
+			}
+			after = record.Name
 			names = append(names, record.Name)
 		}
 		if !page.More {
 			return names
 		}
-		after = names[len(names)-1]
 	}
 }
 
@@ -102,6 +106,7 @@ func TestListWhileObjectsComeAndGo(t *testing.T) {
 		permanent = append(permanent, name)
 		mustPut(t, s, name, "x")
 	}
+	var deleted atomic.Int64
 	var group sync.WaitGroup
 	stop := make(chan struct{})
 	for writer := range 4 {
@@ -116,11 +121,12 @@ func TestListWhileObjectsComeAndGo(t *testing.T) {
 					_, _, _ = s.Put(PutRequest{Name: fmt.Sprintf("%03d", i), Body: strings.NewReader("y")})
 				} else if _, _, err := s.Put(PutRequest{Name: fmt.Sprintf("%03d", i), Body: strings.NewReader("y")}); err == nil {
 					_ = s.Delete(fmt.Sprintf("%03d", i), Condition{})
+					deleted.Add(1)
 				}
 			}
 		})
 	}
-	for range 50 {
+	for deleted.Load() < 300 { // Listing alone is so fast that it would meet no change
 		var got []string
 		for _, name := range listAll(t, s, "", 3) {
 			if strings.HasSuffix(name, "0") {
@@ -171,19 +177,22 @@ func BenchmarkListPage(b *testing.B) {
 
 func TestPageTimeDoesNotDependOnTheNumberOfObjects(t *testing.T) {
 	const small, factor = 1_000, 100
-	fastest := func(idx *index, size int) time.Duration {
+	fastest := func(size int) time.Duration {
+		s := &Store{index: syntheticIndex(size)}
 		best := time.Hour
 		for range 50 {
 			start := time.Now()
 			for range 10 {
-				idx.list("folder/", fmt.Sprintf("folder/%08d", size/2), 100)
+				if page, err := s.List("folder/", fmt.Sprintf("folder/%08d", size/2), 100); err != nil || len(page.Records) != 100 {
+					t.Fatalf("got %d records, %v", len(page.Records), err)
+				}
 			}
 			best = min(best, time.Since(start))
 		}
 		return best
 	}
-	a, b := fastest(syntheticIndex(small), small), fastest(syntheticIndex(small*factor), small*factor)
-	if b > a*factor/5 { // Far from both the same time and a time that grows with the number
+	a, b := fastest(small), fastest(small*factor)
+	if b > a*5 { // Usually they are the same. Looking at every name takes 14 times as long or more
 		t.Errorf("a page takes %v with %d objects and %v with %d", a, small, b, small*factor)
 	}
 }
