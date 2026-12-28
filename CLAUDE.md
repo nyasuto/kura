@@ -12,11 +12,12 @@ make pr-ready   # 整形、lint、ビルド、テスト。CI の Quality と同�
 make vulncheck  # 依存と標準ライブラリの脆弱性。CI は PR と週 1 回に動かす
 ```
 
-PR の前に `make pr-ready` を通す(golangci-lint 2.x が要る。CI で使う版は `.github/workflows/ci.yml`)。
+PR の前に `make pr-ready` を通す(golangci-lint 2.x が要る。CI で使う版は `.github/workflows/ci.yml`)。nginx がなければ、中継越しのテストだけが飛ばされる。
 
 ## 構成
 
 - `cmd/kura`: 引数の解釈と、サーバーの起動と停止。
+- `internal/server`: HTTP の口。依頼を store の操作に、store のエラーを状態コードに直す。エラーは必ず `answerError` で返す(中身を読み捨ててから断る)。
 - `internal/store`: 保存の芯。守る約束のほとんどはここで決まる。HTTP のことは知らない。
   - ディスクを変える操作は、すべて `disk`(`disk.go`)を通す。テストは、これを差し替えて 1 手ずつ失敗させ、停電のあとに残るものを作る(`crash_test.go`)。
 

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -81,7 +82,7 @@ func checkState(t *testing.T, s *Store, expected state) state {
 }
 
 func read(s *Store, name string) (string, error) {
-	object, err := s.Get(name)
+	object, err := s.Get(context.Background(), name)
 	if errors.Is(err, ErrNotFound) {
 		return gone, nil
 	}
@@ -191,7 +192,7 @@ func TestFailureAtEveryStep(t *testing.T) {
 				uncertain := strings.HasPrefix(operation, "sync folder") ||
 					strings.HasPrefix(operation, "rename") && !errors.Is(cause, syscall.ENOSPC)
 				if uncertain {
-					if _, err := s.Get("a"); !errors.Is(err, ErrFailed) {
+					if _, err := s.Get(t.Context(), "a"); !errors.Is(err, ErrFailed) {
 						t.Errorf("the store goes on after a failed %q: %v", operation, err)
 					}
 					select {

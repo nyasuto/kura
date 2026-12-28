@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/nyasuto/kura/internal/store"
 )
 
 const testTimeout = 30 * time.Second // Only reached if something is wrong
@@ -29,7 +31,7 @@ func TestServeUntilDoneFinishesRunningRequests(t *testing.T) {
 		_, _ = io.WriteString(w, "done")
 	})
 	stopped := make(chan error, 1)
-	go func() { stopped <- serveUntilDone(ctx, listener, handler, log.New(io.Discard, "", 0)) }()
+	go func() { stopped <- serveUntilDone(ctx, listener, handler, nil, log.New(io.Discard, "", 0)) }()
 
 	answer := make(chan string, 1)
 	go func() {
@@ -62,59 +64,51 @@ func TestServeUntilDoneFinishesRunningRequests(t *testing.T) {
 	}
 }
 
-func TestLimitStalls(t *testing.T) {
-	const timeout = 300 * time.Millisecond
-	readAll := func(w http.ResponseWriter, r *http.Request) {
-		if _, err := io.Copy(io.Discard, r.Body); err != nil {
-			http.Error(w, "incomplete", http.StatusBadRequest)
-			return
-		}
-		time.Sleep(2 * timeout) // Work after the body must not count as a stall
-		if r.Context().Err() != nil {
-			http.Error(w, "cut off", http.StatusInternalServerError)
-		}
-	}
-	ignoreBody := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }
-
+func TestServeUntilDoneWaitsAfterFailures(t *testing.T) {
 	tests := []struct {
-		name    string
-		handler http.HandlerFunc
-		send    int // Bytes of the body, one every third of the timeout; 6 are announced
-		want    int
+		name string
+		fail func(listener net.Listener, stop func(), storeFailed chan struct{})
+		want error
 	}{
-		{"stalled while reading", readAll, 2, http.StatusBadRequest},
-		{"stalled and not read", ignoreBody, 0, http.StatusForbidden},
-		{"slow but steady", readAll, 6, http.StatusOK},
+		{"store", func(_ net.Listener, _ func(), failed chan struct{}) { close(failed) }, store.ErrFailed},
+		{"store, while shutting down", func(_ net.Listener, stop func(), failed chan struct{}) {
+			stop()
+			time.Sleep(50 * time.Millisecond) // To be in the middle of it
+			close(failed)
+		}, store.ErrFailed},
+		{"listener", func(l net.Listener, _ func(), _ chan struct{}) { _ = l.Close() }, net.ErrClosed},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
 			}
-			server := &http.Server{Handler: limitStalls(tt.handler, timeout)}
-			go func() { _ = server.Serve(listener) }()
-			defer func() { _ = server.Close() }()
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			started, finish, storeFailed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				close(started)
+				<-finish
+			})
+			stopped := make(chan error, 1)
+			go func() { stopped <- serveUntilDone(ctx, listener, handler, storeFailed, log.New(io.Discard, "", 0)) }()
+			go func() {
+				if response, err := http.Get("http://" + listener.Addr().String()); err == nil {
+					_ = response.Body.Close()
+				}
+			}()
 
-			conn, err := net.Dial("tcp", listener.Addr().String())
-			if err != nil {
-				t.Fatal(err)
+			<-started
+			tt.fail(listener, stop, storeFailed)
+			select {
+			case err := <-stopped:
+				t.Errorf("returned %v while a handler was running", err)
+			case <-time.After(100 * time.Millisecond):
 			}
-			defer func() { _ = conn.Close() }()
-			_ = conn.SetDeadline(time.Now().Add(testTimeout))
-			_, _ = io.WriteString(conn, "PUT / HTTP/1.1\r\nHost: kura\r\nContent-Length: 6\r\n\r\n")
-			for range tt.send {
-				time.Sleep(timeout / 3)
-				_, _ = io.WriteString(conn, "x")
-			}
-			response, err := http.ReadResponse(bufio.NewReader(conn), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_ = response.Body.Close()
-			if response.StatusCode != tt.want {
-				t.Errorf("got status %d, want %d", response.StatusCode, tt.want)
+			close(finish)
+			if err := <-stopped; !errors.Is(err, tt.want) {
+				t.Errorf("got %v, want %v", err, tt.want)
 			}
 		})
 	}

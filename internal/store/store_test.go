@@ -76,7 +76,11 @@ func TestReopenKeepsRecords(t *testing.T) {
 	want := mustPut(t, s, "a", "content")
 	_ = s.Close()
 
-	object, err := mustReopen(t, dir).Get("a")
+	reopened := mustReopen(t, dir)
+	if !s.IsNew() || reopened.IsNew() {
+		t.Errorf("IsNew: %v at first and %v later", s.IsNew(), reopened.IsNew())
+	}
+	object, err := reopened.Get(t.Context(), "a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +275,7 @@ func TestMissingContentIsNotAMissingObject(t *testing.T) {
 	if err := os.Remove(s.layout.blob(record.Hash)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Get("a"); !errors.Is(err, ErrDamaged) || errors.Is(err, ErrNotFound) {
+	if _, err := s.Get(t.Context(), "a"); !errors.Is(err, ErrDamaged) || errors.Is(err, ErrNotFound) {
 		t.Errorf("got %v, want ErrDamaged", err)
 	}
 }
@@ -284,7 +288,7 @@ func TestUnavailableContentIsNotDamaged(t *testing.T) {
 	if err := errors.Join(os.Remove(path), os.Symlink(path, path)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Get("a"); err == nil || errors.Is(err, ErrDamaged) {
+	if _, err := s.Get(t.Context(), "a"); err == nil || errors.Is(err, ErrDamaged) {
 		t.Errorf("got %v, want an error other than ErrDamaged", err)
 	}
 }
@@ -325,7 +329,7 @@ func TestDamagedRecord(t *testing.T) {
 	if err := s.Damage(); err == nil || !strings.Contains(err.Error(), path) {
 		t.Errorf("Damage does not name the file: %v", err)
 	}
-	_, getErr := s.Get("a")
+	_, getErr := s.Get(t.Context(), "a")
 	_, _, putErr := s.Put(PutRequest{Name: "a", Condition: Condition{Absent: true}, Body: strings.NewReader("x")})
 	for operation, err := range map[string]error{"get": getErr, "put": putErr, "delete": s.Delete("a", Condition{})} {
 		if !errors.Is(err, ErrDamaged) {
