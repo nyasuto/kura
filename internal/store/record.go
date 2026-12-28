@@ -59,9 +59,8 @@ func decodeRecord(data []byte) (Record, error) {
 	if err := json.Unmarshal(body, &record); err != nil {
 		return Record{}, fmt.Errorf("failed to decode it: %w", err)
 	}
-	if err := ValidateName(record.Name); err != nil {
-		return Record{}, err
-	}
+	// Not ValidateName: a rule that is added there must not turn stored records
+	// into damaged ones
 	if record.Version == 0 || record.Size < 0 || record.Deleted != (record.Hash == Hash{}) {
 		return Record{}, errors.New("its fields contradict each other")
 	}

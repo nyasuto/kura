@@ -96,7 +96,12 @@ func read(s *Store, name string) (string, error) {
 // unsyncedDisk saves time where only the visible state matters.
 type unsyncedDisk struct{ osDisk }
 
-func (unsyncedDisk) syncDir(string) error { return nil }
+func (unsyncedDisk) openFolder(string) (diskFolder, error) { return unsyncedFolder{}, nil }
+
+type unsyncedFolder struct{ io.Closer }
+
+func (unsyncedFolder) Sync() error  { return nil }
+func (unsyncedFolder) Close() error { return nil }
 
 func checkPowerCuts(t *testing.T, d *crashDisk, expected state) {
 	t.Helper()
@@ -122,7 +127,7 @@ func forEachStep(t *testing.T, test func(t *testing.T, d *crashDisk, s *Store, s
 	opened := len(d.steps)
 	apply(t, s, changes)
 	steps := d.steps[opened:]
-	if len(steps) < 5*len(changes) { // A record alone takes 5
+	if len(steps) < 6*len(changes) { // A record alone takes 6
 		t.Fatalf("suspiciously few steps: %q", steps)
 	}
 
@@ -232,9 +237,13 @@ func TestCrashWhileInitializing(t *testing.T) {
 	d := newCrashDisk(t.TempDir())
 	_ = mustOpen(t, d).Close()
 
+	total, seen := make(map[string]int), make(map[string]int)
+	for _, name := range d.steps {
+		total[name]++
+	}
 	for step, name := range d.steps {
-		// All folders are treated alike, so look at a few of them only
-		if step > 5 && step < len(d.steps)-5 && step%100 != 0 && d.steps[step-1] == name && d.steps[step+1] == name {
+		// The 512 folders are treated alike, so look at the first and last ones only
+		if seen[name]++; seen[name] > 3 && seen[name] < total[name]-1 {
 			continue
 		}
 		t.Run(strings.ReplaceAll(name, " ", "_"), func(t *testing.T) {
@@ -247,8 +256,7 @@ func TestCrashWhileInitializing(t *testing.T) {
 			}
 			checkPowerCuts(t, d, nil)
 			d.fail = func(int) error { return nil }
-			_ = mustOpen(t, d).Close()
-			checkPowerCuts(t, d, nil)
+			checkPowerCuts(t, d, apply(t, mustOpen(t, d), changes[:1]))
 		})
 	}
 }
@@ -259,10 +267,10 @@ func TestOpenFailsIfFoldersCannotBeSynced(t *testing.T) {
 	first := len(d.steps)
 	_ = mustOpen(t, d).Close()
 	steps := d.steps[first:]
-	if len(steps) != 512 {
-		t.Fatalf("opening an existing store takes %d steps, want one for each folder", len(steps))
+	if len(steps) != 2*513 {
+		t.Fatalf("opening an existing store takes %d steps, want two for each folder", len(steps))
 	}
-	for _, step := range []int{0, 255, 256, 511} {
+	for _, step := range []int{1, 3, 511, 513, 515, 1025} {
 		start := len(d.steps)
 		d.fail = func(current int) error {
 			if current == start+step {

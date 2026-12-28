@@ -204,6 +204,24 @@ func TestOnlyOneConcurrentCreationSucceeds(t *testing.T) {
 	}
 }
 
+func TestDeleteAndPutDoNotBothSucceed(t *testing.T) {
+	s, _ := openTemp(t)
+	for range 50 {
+		hash := mustPut(t, s, "a", "old").Hash
+		condition := Condition{Match: &hash}
+		var group sync.WaitGroup
+		var putErr, deleteErr error
+		group.Go(func() {
+			_, _, putErr = s.Put(PutRequest{Name: "a", Condition: condition, Body: strings.NewReader("new")})
+		})
+		group.Go(func() { deleteErr = s.Delete("a", condition) })
+		group.Wait()
+		if (putErr == nil) == (deleteErr == nil) {
+			t.Fatalf("put: %v, delete: %v, want exactly one success", putErr, deleteErr)
+		}
+	}
+}
+
 func TestRefusedPutLeavesNothing(t *testing.T) {
 	wrong := Hash{1}
 	broken := errors.New("connection lost")
@@ -255,6 +273,19 @@ func TestMissingContentIsNotAMissingObject(t *testing.T) {
 	}
 	if _, err := s.Get("a"); !errors.Is(err, ErrDamaged) || errors.Is(err, ErrNotFound) {
 		t.Errorf("got %v, want ErrDamaged", err)
+	}
+}
+
+func TestUnavailableContentIsNotDamaged(t *testing.T) {
+	s, _ := openTemp(t)
+	path := s.layout.blob(mustPut(t, s, "a", "content").Hash)
+	// A link to itself fails like a lack of file descriptors: with another error
+	// than a missing file
+	if err := errors.Join(os.Remove(path), os.Symlink(path, path)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get("a"); err == nil || errors.Is(err, ErrDamaged) {
+		t.Errorf("got %v, want an error other than ErrDamaged", err)
 	}
 }
 
@@ -326,6 +357,15 @@ func TestOpenRefuses(t *testing.T) {
 		{"foreign file", func(dir string) error {
 			return os.WriteFile(filepath.Join(dir, "notes.txt"), nil, 0o600)
 		}, "contains notes.txt"},
+		{"foreign tmp", func(dir string) error {
+			if err := os.Mkdir(filepath.Join(dir, "tmp"), 0o700); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(dir, "tmp", "1"), []byte("my notes"), 0o600)
+		}, "contains tmp/1"},
+		{"tmp is a link", func(dir string) error {
+			return os.Symlink(os.TempDir(), filepath.Join(dir, "tmp"))
+		}, "contains tmp"},
 		{"records without format", func(dir string) error {
 			if err := os.MkdirAll(filepath.Join(dir, "names", "3f"), 0o700); err != nil {
 				return err
@@ -353,8 +393,17 @@ func TestOpenRefuses(t *testing.T) {
 			if _, err := Open(dir); err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("got %v, want an error with %q", err, tt.want)
 			}
-			if _, err := os.Stat(filepath.Join(dir, "lock")); tt.name == "foreign file" && err == nil {
-				t.Error("left a lock file in a foreign directory")
+			if tt.name == "foreign file" {
+				link := filepath.Join(t.TempDir(), "link")
+				if err := os.Symlink(dir, link); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Open(link); err == nil {
+					t.Error("not refused through a symbolic link")
+				}
+				if _, err := os.Stat(filepath.Join(dir, "lock")); err == nil {
+					t.Error("left a lock file in a foreign directory")
+				}
 			}
 		})
 	}

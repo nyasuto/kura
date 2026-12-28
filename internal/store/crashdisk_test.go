@@ -18,8 +18,10 @@ var errCrashed = errors.New("the process has ended")
 // the process is killed is in the directory itself.
 //
 // It assumes the least that POSIX allows: the content of a file is lost unless
-// the file was synced, and a change to a folder may or may not survive until the
-// folder is synced.
+// the file was synced, and changes to a folder may or may not survive until the
+// folder is synced. But it does not try that only some of the unsynced changes to
+// one folder survive. That matters if more than one change is made before a sync,
+// which only happens during initialization.
 type crashDisk struct {
 	real osDisk
 	root string
@@ -117,12 +119,29 @@ func (d *crashDisk) remove(path string) error {
 	return nil
 }
 
-func (d *crashDisk) syncDir(dir string) error {
-	if err := d.step("sync folder", dir); err != nil {
+func (d *crashDisk) openFolder(path string) (diskFolder, error) {
+	if err := d.step("open folder", path); err != nil {
+		return nil, err
+	}
+	folder, err := d.real.openFolder(path)
+	if err != nil {
+		return nil, err
+	}
+	return &crashFolder{diskFolder: folder, disk: d, path: path}, nil
+}
+
+type crashFolder struct {
+	diskFolder
+	disk *crashDisk
+	path string
+}
+
+func (f *crashFolder) Sync() error {
+	if err := f.disk.step("sync folder", f.path); err != nil {
 		return err
 	}
-	folder := d.folder(dir)
-	folder.synced = maps.Clone(folder.now)
+	state := f.disk.folder(f.path)
+	state.synced = maps.Clone(state.now)
 	return nil
 }
 

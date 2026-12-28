@@ -22,7 +22,7 @@ import (
 const (
 	formatName = "format"
 	lockName   = "lock"
-	blobsName  = "blobs"
+	blobsName  = "blobs" // On the same file system as tmp, like names
 	namesName  = "names"
 	tmpName    = "tmp"
 
@@ -59,21 +59,29 @@ func (l layout) folders(parent string) []string {
 	return folders
 }
 
+// resolveDir returns the path of the data directory without symbolic links.
+func resolveDir(dir string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("data directory does not exist: %s (create it first if this is a new store)", dir)
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to find data directory: %w", err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("failed to check data directory: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("data directory is not a directory: %s", dir)
+	}
+	return resolved, nil
+}
+
 // inspect reports whether the directory still has to be initialized. It fails if
 // the directory is neither new nor a store that this version can read, and
 // changes nothing.
 func (l layout) inspect() (isNew bool, err error) {
-	info, err := os.Stat(l.dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, fmt.Errorf("data directory does not exist: %s (create it first if this is a new store)", l.dir)
-	}
-	if err != nil {
-		return false, fmt.Errorf("failed to check data directory: %w", err)
-	}
-	if !info.IsDir() {
-		return false, fmt.Errorf("data directory is not a directory: %s", l.dir)
-	}
-
 	format, err := os.ReadFile(l.format())
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -101,13 +109,26 @@ func (l layout) checkNew() error {
 		switch {
 		case relative == "lost+found": // The directory is a file system of its own
 			return fs.SkipDir
-		case relative == ".", relative == lockName, top == tmpName:
+		case relative == ".", relative == lockName:
 			return nil
-		case (top == blobsName || top == namesName) && entry.IsDir():
+		case (top == blobsName || top == namesName || relative == tmpName) && entry.IsDir():
+			return nil
+		case top == tmpName && isUnfinishedFormat(path, entry):
 			return nil
 		}
 		return fmt.Errorf("not a kura data directory: %s has no %s file, but contains %s", l.dir, formatName, relative)
 	})
+}
+
+// isUnfinishedFormat reports whether the file can be what initialize had written
+// of the format file when it was interrupted.
+func isUnfinishedFormat(path string, entry fs.DirEntry) bool {
+	info, err := entry.Info()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > int64(len(currentFormat)) {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	return err == nil && strings.HasPrefix(currentFormat, string(data))
 }
 
 // initialize creates the folders and then the format file, which marks the
@@ -121,8 +142,9 @@ func (l layout) initialize(d disk) error {
 			return fmt.Errorf("failed to create folder: %w", err)
 		}
 	}
+	// The format file must not survive a power cut without the folders
 	for _, folder := range []string{filepath.Join(l.dir, blobsName), filepath.Join(l.dir, namesName), l.dir} {
-		if err := d.syncDir(folder); err != nil {
+		if err := syncFolder(d, folder); err != nil {
 			return fmt.Errorf("failed to sync folder: %w", err)
 		}
 	}
@@ -134,10 +156,7 @@ func (l layout) initialize(d disk) error {
 	if err := d.rename(temp, l.format()); err != nil {
 		return fmt.Errorf("failed to write format: %w", err)
 	}
-	if err := d.syncDir(l.dir); err != nil {
-		return fmt.Errorf("failed to sync data directory: %w", err)
-	}
-	return nil
+	return nil // Durable after syncFolders
 }
 
 // clearTemp removes what was unfinished when the last process ended.
@@ -154,12 +173,13 @@ func (l layout) clearTemp(d disk) error {
 	return nil
 }
 
-// syncFolders makes sure that all contents and records that are visible now
-// survive a power cut. The last process may have ended between renaming a file
-// and syncing its folder.
+// syncFolders makes sure that the format file and all contents and records that
+// are visible now survive a power cut. The last process may have ended between
+// renaming a file and syncing its folder.
 func (l layout) syncFolders(d disk) error {
-	for _, folder := range append(l.folders(blobsName), l.folders(namesName)...) {
-		if err := d.syncDir(folder); err != nil {
+	folders := append([]string{l.dir}, l.folders(blobsName)...)
+	for _, folder := range append(folders, l.folders(namesName)...) {
+		if err := syncFolder(d, folder); err != nil {
 			return fmt.Errorf("failed to sync folder: %w", err)
 		}
 	}

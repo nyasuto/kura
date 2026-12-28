@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -75,12 +76,17 @@ type Store struct {
 }
 
 // Open opens the store in dir, which must exist, and initializes it if it is
-// empty. The caller must Close the store.
+// empty. Do not use it to look for damage: an empty directory may be a disk that
+// is not mounted. The caller must Close the store.
 //
 // Records that cannot be read do not prevent opening. See Damage.
 func Open(dir string) (*Store, error) { return open(dir, osDisk{}) }
 
 func open(dir string, d disk) (s *Store, err error) {
+	dir, err = resolveDir(dir)
+	if err != nil {
+		return nil, err
+	}
 	l := layout{dir: dir}
 	// Do not put a lock file into a directory that belongs to something else
 	if _, err := l.inspect(); err != nil {
@@ -128,7 +134,8 @@ func (s *Store) Close() error {
 	return nil
 }
 
-// Failed is closed when the store has failed as described at ErrFailed.
+// Failed is closed when the store has failed as described at ErrFailed. The
+// process should end then, so that the next one can open the store.
 func (s *Store) Failed() <-chan struct{} { return s.failed }
 
 // Damage returns an error for the records that could not be read when the store
@@ -206,7 +213,8 @@ func (s *Store) Delete(name string, condition Condition) error {
 	return err
 }
 
-// Object is an object that is being read. The caller must close Content.
+// Object is an object that is being read. The caller must close Content, which is
+// not compared with the hash and the size in the record yet (issue 4).
 type Object struct {
 	Record  Record
 	Content io.ReadSeekCloser
@@ -226,8 +234,11 @@ func (s *Store) Get(name string) (*Object, error) {
 		return nil, ErrNotFound
 	}
 	file, err := os.Open(s.layout.blob(record.Hash))
-	if err != nil {
-		return nil, fmt.Errorf("%w: failed to open content of %q: %w", ErrDamaged, name, err)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%w: content of %q is missing: %w", ErrDamaged, name, err)
+	}
+	if err != nil { // Such as too many open files, which says nothing about the content
+		return nil, fmt.Errorf("failed to open content of %q: %w", name, err)
 	}
 	return &Object{Record: record, Content: file}, nil
 }
@@ -319,7 +330,7 @@ func (s *Store) replaceRecord(current, next Record) (Record, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.index.records[next.Name] = next
+	s.index.set(next)
 	return next, nil
 }
 
@@ -327,6 +338,13 @@ func (s *Store) replaceRecord(current, next Record) (Record, error) {
 // failure the file is gone. If it is unknown whether the move will survive, the
 // store fails.
 func (s *Store) publish(temp, path string) error {
+	// Before the rename, while a lack of file descriptors does no harm yet
+	folder, err := s.disk.openFolder(filepath.Dir(path))
+	if err != nil {
+		_ = s.disk.remove(temp) // Best effort; the next start removes it too
+		return writeError(err)
+	}
+	defer func() { _ = folder.Close() }()
 	if err := s.disk.rename(temp, path); err != nil {
 		if isNoSpace(err) { // The folder cannot grow; the file is where it was
 			_ = s.disk.remove(temp) // Best effort; the next start removes it too
@@ -334,7 +352,7 @@ func (s *Store) publish(temp, path string) error {
 		}
 		return s.fail(err)
 	}
-	if err := s.disk.syncDir(filepath.Dir(path)); err != nil {
+	if err := folder.Sync(); err != nil {
 		return s.fail(err)
 	}
 	return nil

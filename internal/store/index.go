@@ -32,11 +32,15 @@ func loadIndex(l layout) (*index, error) {
 				idx.damaged[path] = err
 				continue
 			}
-			idx.records[record.Name] = record
+			idx.set(record)
 		}
 	}
 	return idx, nil
 }
+
+// set adds the record or replaces the previous one of the same name. All changes
+// go through here.
+func (idx *index) set(record Record) { idx.records[record.Name] = record }
 
 func readRecord(l layout, path string) (Record, error) {
 	data, err := os.ReadFile(path)
