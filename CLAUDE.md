@@ -14,6 +14,12 @@ make vulncheck  # 依存と標準ライブラリの脆弱性。CI は PR と週 
 
 PR の前に `make pr-ready` を通す(golangci-lint 2.x が要る。CI で使う版は `.github/workflows/ci.yml`)。
 
+## 構成
+
+- `cmd/kura`: 引数の解釈と、サーバーの起動と停止。
+- `internal/store`: 保存の芯。守る約束のほとんどはここで決まる。HTTP のことは知らない。
+  - ディスクを変える操作は、すべて `disk`(`disk.go`)を通す。テストは、これを差し替えて 1 手ずつ失敗させ、停電のあとに残るものを作る(`crash_test.go`)。
+
 ## 守る約束
 
 1. 成功を返した書き込みは、電源が落ちても消えない。
