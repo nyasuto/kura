@@ -28,17 +28,28 @@ func parsePut(r *http.Request, name string) (store.PutRequest, error) {
 	if err != nil {
 		return store.PutRequest{}, err
 	}
-	hash, err := parseDigest(r.Header)
+	hash, err := parseDigest(r)
 	if err != nil {
 		return store.PutRequest{}, err
 	}
-	if r.Header.Get("Content-Range") != "" {
+	if hasValue(r.Header, "Content-Range") {
 		return store.PutRequest{}, badRequestf("a part of an object cannot be stored")
 	}
-	if coding := r.Header.Get("Content-Encoding"); coding != "" && !strings.EqualFold(coding, "identity") {
-		return store.PutRequest{}, &requestError{http.StatusUnsupportedMediaType, "Content-Encoding is not supported"}
+	for _, coding := range r.Header.Values("Content-Encoding") {
+		if coding != "" && !strings.EqualFold(coding, "identity") {
+			return store.PutRequest{}, &requestError{http.StatusUnsupportedMediaType, "Content-Encoding is not supported"}
+		}
+	}
+	// HTTP takes this for an empty body, but it is more likely a forgotten one
+	if r.ContentLength == 0 && r.Header.Get("Content-Length") == "" {
+		return store.PutRequest{}, &requestError{http.StatusLengthRequired, "Content-Length is missing"}
 	}
 	return store.PutRequest{Name: name, Type: r.Header.Get("Content-Type"), Condition: condition, Hash: hash}, nil
+}
+
+// hasValue reports whether any of the lines with this name is not empty.
+func hasValue(header http.Header, name string) bool {
+	return strings.Join(header.Values(name), "") != ""
 }
 
 // parseCondition reads the condition for a change: If-None-Match with a star or
@@ -48,7 +59,7 @@ func parseCondition(header http.Header) (store.Condition, error) {
 	if len(absent)+len(match) > 1 {
 		return store.Condition{}, badRequestf("only one condition can be used")
 	}
-	if header.Get("If-Modified-Since") != "" || header.Get("If-Unmodified-Since") != "" {
+	if hasValue(header, "If-Modified-Since") || hasValue(header, "If-Unmodified-Since") {
 		return store.Condition{}, badRequestf("a change cannot depend on a date, use If-Match")
 	}
 	switch {
@@ -81,8 +92,14 @@ func parseETag(text string) (store.Hash, error) {
 
 // parseDigest returns the SHA-256 in the Content-Digest header (RFC 9530), or nil
 // without that header.
-func parseDigest(header http.Header) (*store.Hash, error) {
-	values := header.Values("Content-Digest")
+func parseDigest(r *http.Request) (*store.Hash, error) {
+	if _, announced := r.Trailer["Content-Digest"]; announced {
+		return nil, badRequestf("Content-Digest must be sent before the content")
+	}
+	if hasValue(r.Header, "Repr-Digest") || hasValue(r.Header, "Content-MD5") {
+		return nil, badRequestf("only Content-Digest is checked, not Repr-Digest or Content-MD5")
+	}
+	values := r.Header.Values("Content-Digest")
 	if len(values) == 0 {
 		return nil, nil
 	}

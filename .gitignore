@@ -2,6 +2,7 @@
 /bin/
 /data/
 /key
+/auth
 
 # Python
 __pycache__/

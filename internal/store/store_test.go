@@ -76,7 +76,11 @@ func TestReopenKeepsRecords(t *testing.T) {
 	want := mustPut(t, s, "a", "content")
 	_ = s.Close()
 
-	object, err := mustReopen(t, dir).Get("a")
+	reopened := mustReopen(t, dir)
+	if !s.IsNew() || reopened.IsNew() {
+		t.Errorf("IsNew: %v at first and %v later", s.IsNew(), reopened.IsNew())
+	}
+	object, err := reopened.Get("a")
 	if err != nil {
 		t.Fatal(err)
 	}

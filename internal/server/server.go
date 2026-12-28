@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/nyasuto/kura/internal/store"
 )
@@ -16,9 +17,11 @@ const objectsPath = "/v1/objects/"
 
 // Config holds the settings of the server.
 type Config struct {
-	Key       string // Clients must send it as "Authorization: Bearer <key>"
+	Key       string // Clients must send it as "Authorization: Bearer <key>"; without one all are refused
 	MaxObject int64  // Size limit of one object in bytes
-	Logger    *log.Logger
+	// StallTimeout is how long a client may send nothing of its request body.
+	StallTimeout time.Duration
+	Logger       *log.Logger
 }
 
 type server struct {
@@ -28,7 +31,7 @@ type server struct {
 
 // New returns a handler that serves the objects in s.
 func New(s *store.Store, config Config) http.Handler {
-	return &server{store: s, config: config}
+	return limitStalls(&server{store: s, config: config}, config.StallTimeout)
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -50,5 +53,5 @@ func (s *server) authorized(r *http.Request) bool {
 	scheme, key, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 	// Comparing hashes takes the same time whatever the key and its length are
 	got, want := sha256.Sum256([]byte(key)), sha256.Sum256([]byte(s.config.Key))
-	return strings.EqualFold(scheme, "Bearer") && subtle.ConstantTimeCompare(got[:], want[:]) == 1
+	return s.config.Key != "" && strings.EqualFold(scheme, "Bearer") && subtle.ConstantTimeCompare(got[:], want[:]) == 1
 }

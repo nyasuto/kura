@@ -24,7 +24,7 @@ mkdir data
 
 | `kura serve` のオプション | 意味 | 既定 |
 |---|---|---|
-| `-data` | 荷物を置くフォルダ。打ち間違いを新しい保管庫と取り違えないよう、なければ作らずに終わる | 必須 |
+| `-data` | 荷物を置くフォルダ。打ち間違いを新しい保管庫と取り違えないよう、なければ作らずに終わる。空なら新しい保管庫にし、ログに書く | 必須 |
 | `-key-file` | 利用者が `Authorization: Bearer` で送る鍵のファイル。印字できる ASCII を 1 行で、空白は使えない | 必須 |
 | `-addr` | 待ち受ける場所。ほかの機械からも受けるときは `:8090` | `127.0.0.1:8090` |
 | `-max-object` | 荷物 1 個の大きさの上限(バイト) | 1073741824(1GiB) |
@@ -44,15 +44,17 @@ mkdir data
 どの依頼にも鍵が要る。
 
 ```bash
-auth="Authorization: Bearer $(cat key)"
+(umask 077 && echo "Authorization: Bearer $(cat key)" > auth)
 url=http://127.0.0.1:8090/v1/objects
 
-curl -H "$auth" -T photo.jpg "$url/album/photo.jpg"                      # 預ける
-curl -H "$auth" -H 'If-None-Match: *' -T photo.jpg "$url/album/2.jpg"    # なければ預ける
-curl -H "$auth" -o copy.jpg "$url/album/photo.jpg"                       # 受け取る
-curl -H "$auth" -I "$url/album/photo.jpg"                                # 大きさとハッシュだけを見る
-curl -H "$auth" -X DELETE "$url/album/photo.jpg"                         # 消す
+curl -f -H @auth -T photo.jpg "$url/album/photo.jpg"                    # 預ける
+curl -f -H @auth -H 'If-None-Match: *' -T photo.jpg "$url/album/2.jpg"  # なければ預ける
+curl -f -H @auth -o copy.jpg "$url/album/photo.jpg"                     # 受け取る
+curl -f -H @auth -I "$url/album/photo.jpg"                              # 大きさとハッシュだけを見る
+curl -f -H @auth -X DELETE "$url/album/photo.jpg"                       # 消す
 ```
+
+`-f` は断られたときに curl を失敗させ、`-H @auth` は鍵をほかの利用者から見える引数に出さないための書き方。
 
 | 依頼 | 応答 |
 |---|---|
@@ -62,8 +64,8 @@ curl -H "$auth" -X DELETE "$url/album/photo.jpg"                         # 消�
 
 - **応答のヘッダー**: `ETag` は中身の SHA-256(引用符付きの 16 進数)、`Kura-Version` は書き換えのたびに 1 増える番号。`Content-Type` は預けたときのものを返す。
 - **条件付きの書き込み**: `If-None-Match: *`(なければ書く)か `If-Match: "…"`(中身がこれのままなら書き換える、消す)。合わなければ 412 で、荷物があれば、いまの `ETag` も返す。
-- **返事を受け取れなかったとき**: 同じ条件付きの依頼をもう一度送る。412 の `ETag` が自分の中身の SHA-256 と同じなら、書けている。
-- **中身の確認(任意)**: `Content-Digest: sha-256=:…:`(SHA-256 の Base64)を添えると、届いた中身と違うときに 400 で断る。
+- **返事を受け取れなかったとき**: 同じ条件付きの依頼をもう一度送る。412 の `ETag` が自分の中身の SHA-256 と同じなら、書けている。サーバーは断るとき中身を読まずに接続を閉じるので、送り終わるまで応答を読まない利用者(Python の `http.client` など)では、大きな荷物が送信エラーに見える。`Expect: 100-continue` を付けるか、エラーのあとは `HEAD` で `ETag` を見る。
+- **中身の確認(任意)**: `Content-Digest: sha-256=:…:`(SHA-256 の Base64)を添えると、届いた中身と違うときに 400 で断る。中身より前に送る(トレーラーでは受けない)。
 - **名前**: UTF-8 で 1,024 バイトまで。`/` で区切れる。制御文字、空の区切り(`a//b`)、`.` と `..` の区切りは使えない。`?`、`#`、`%` は `%3F`、`%23`、`%25` と書く。同じ文字でも Unicode の表し方が違えば、別の名前になる。
 
 | 断るとき | 状態コード |
@@ -71,6 +73,7 @@ curl -H "$auth" -X DELETE "$url/album/photo.jpg"                         # 消�
 | 名前やヘッダーが使えない、中身が途中で切れた、`Content-Digest` と違う | 400 |
 | 鍵がない、違う | 401 |
 | 1 分のあいだ、中身が少しも届かない | 408 |
+| 中身の長さが分からない(`Content-Length` もチャンク送信もない) | 411 |
 | 条件が合わない | 412 |
 | `-max-object` より大きい | 413 |
 | 圧縮して送っている(`Content-Encoding`) | 415 |

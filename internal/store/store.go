@@ -72,6 +72,8 @@ type Store struct {
 	index   *index
 	failure error
 
+	isNew bool
+
 	failed chan struct{} // Closed when failure is set
 }
 
@@ -122,7 +124,7 @@ func open(dir string, d disk) (s *Store, err error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{layout: l, disk: d, lock: lock, index: index, failed: make(chan struct{})}, nil
+	return &Store{layout: l, disk: d, lock: lock, index: index, isNew: isNew, failed: make(chan struct{})}, nil
 }
 
 // Close releases the data directory. No other method may be running or called
@@ -133,6 +135,9 @@ func (s *Store) Close() error {
 	}
 	return nil
 }
+
+// IsNew reports whether Open found an empty directory and made a store of it.
+func (s *Store) IsNew() bool { return s.isNew }
 
 // Failed is closed when the store has failed as described at ErrFailed. The
 // process should end then, so that the next one can open the store.

@@ -26,6 +26,8 @@ import (
 const (
 	testKey     = "secret"
 	testTimeout = 30 * time.Second // Only reached if something is wrong
+	// Reached on purpose, but must not be in the way of a slow computer
+	testStallTimeout = 2 * time.Second
 )
 
 // testServer is a running server with an empty store.
@@ -43,7 +45,9 @@ func newTestServer(t *testing.T, maxObject int64) testServer {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	server := httptest.NewServer(New(s, Config{Key: testKey, MaxObject: maxObject, Logger: log.New(io.Discard, "", 0)}))
+	server := httptest.NewServer(New(s, Config{
+		Key: testKey, MaxObject: maxObject, StallTimeout: testStallTimeout, Logger: log.New(io.Discard, "", 0),
+	}))
 	t.Cleanup(server.Close)
 	return testServer{Server: server, t: t, data: data}
 }
@@ -129,6 +133,9 @@ func TestLifeOfAnObject(t *testing.T) {
 	}
 	replaced := s.put(name, "second", "Content-Type", "text/plain")
 	replaced.expect(t, "second put", http.StatusOK)
+	if replaced.header.Get("ETag") != etagOfSecond || replaced.header.Get("Kura-Version") != "2" {
+		t.Errorf("second put: unexpected headers %v", replaced.header)
+	}
 
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		got := s.do(method, objectsPath+name, nil)
@@ -149,6 +156,12 @@ func TestLifeOfAnObject(t *testing.T) {
 
 	s.get(name, "If-None-Match", etagOfSecond).expect(t, "get of a known content", http.StatusNotModified)
 	s.get(name, "If-None-Match", etagOfFirst).expect(t, "get of a new content", http.StatusOK)
+
+	part := s.get(name, "Range", "bytes=1-3")
+	part.expect(t, "get of a part", http.StatusPartialContent)
+	if part.body != "eco" || part.header.Get("Content-Range") != "bytes 1-3/6" {
+		t.Errorf("got part %q with headers %v", part.body, part.header)
+	}
 
 	for range 2 {
 		s.do(http.MethodDelete, objectsPath+name, nil).expect(t, "delete", http.StatusNoContent)
@@ -255,6 +268,8 @@ func TestRefusedHeaders(t *testing.T) {
 		{"date condition", "If-Unmodified-Since", "Mon, 28 Dec 2026 00:00:00 GMT", http.StatusBadRequest},
 		{"part of an object", "Content-Range", "bytes 0-4/10", http.StatusBadRequest},
 		{"compressed", "Content-Encoding", "gzip", http.StatusUnsupportedMediaType},
+		{"not compressed", "Content-Encoding", "identity", http.StatusCreated},
+		{"digest under another name", "Repr-Digest", digestOfFirst, http.StatusBadRequest},
 		{"type that is not ASCII", "Content-Type", "text/荷物", http.StatusBadRequest},
 	}
 	for _, tt := range tests {
@@ -269,6 +284,44 @@ func TestRefusedHeaders(t *testing.T) {
 	s := newTestServer(t, 1000)
 	s.put("a", "first", "If-Match", etagOfFirst, "If-None-Match", "*").expect(t, "two conditions", http.StatusBadRequest)
 	s.do(http.MethodDelete, objectsPath+"a", nil, "If-None-Match", "*").expect(t, "delete if absent", http.StatusBadRequest)
+}
+
+// The client of net/http does not send these.
+func TestRefusedRawRequests(t *testing.T) {
+	tests := []struct {
+		name, version, rest string
+		want                int
+	}{
+		{"empty object", "1.1", "Content-Length: 0\r\n", http.StatusCreated},
+		{"no length", "1.1", "", http.StatusLengthRequired},
+		{"no length in HTTP/1.0", "1.0", "", http.StatusLengthRequired},
+		{"chunks in HTTP/1.0", "1.0", "Transfer-Encoding: chunked\r\n", http.StatusLengthRequired},
+		{"condition twice", "1.1", "Content-Length: 0\r\nIf-None-Match: *\r\nIf-None-Match: *\r\n", http.StatusBadRequest},
+		{"coding in the second line", "1.1",
+			"Content-Length: 0\r\nContent-Encoding: identity\r\nContent-Encoding: gzip\r\n", http.StatusUnsupportedMediaType},
+		{"range in the second line", "1.1",
+			"Content-Length: 0\r\nContent-Range:\r\nContent-Range: bytes 0-4/10\r\n", http.StatusBadRequest},
+		{"digest after the content", "1.1",
+			"Transfer-Encoding: chunked\r\nTrailer: Content-Digest\r\n", http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestServer(t, 1000)
+			if got := s.raw("PUT " + objectsPath + "a HTTP/" + tt.version + "\r\n" + tt.rest); got != tt.want {
+				t.Errorf("got status %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestServerWithoutKeyRefusesEverything(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, objectsPath+"a", nil)
+	request.Header.Set("Authorization", "Bearer ")
+	recorder := httptest.NewRecorder()
+	New(nil, Config{}).ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Errorf("got status %d", recorder.Code)
+	}
 }
 
 func TestKeyIsRequired(t *testing.T) {
