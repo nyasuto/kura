@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,8 @@ func TestRunExitCodes(t *testing.T) {
 		{"missing option", []string{"serve"}, exitUsage},
 		{"empty key", []string{"serve", "-data", data, "-key-file", writeKey(t, "")}, exitFailure},
 		{"check without data", []string{"check"}, exitUsage},
+		{"check of a missing directory", []string{"check", "-data", filepath.Join(data, "missing")}, exitFailure},
+		{"check", []string{"check", "-data", data}, exitFailure}, // Not implemented
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -53,13 +56,15 @@ func TestServeAnswersAndStops(t *testing.T) {
 		_ = logWriter.Close()
 	}()
 
-	lines := bufio.NewScanner(logReader)
-	if !lines.Scan() {
-		t.Fatal("the server logged nothing")
+	var addr string
+	for lines := bufio.NewScanner(logReader); addr == ""; {
+		if !lines.Scan() {
+			t.Fatal("the server ended without listening")
+		}
+		_, addr, _ = strings.Cut(lines.Text(), "listening on ")
 	}
-	_, addr, found := strings.Cut(lines.Text(), "listening on ")
-	if !found {
-		t.Fatalf("unexpected first log line: %s", lines.Text())
+	if !strings.HasPrefix(addr, "127.0.0.1:") {
+		t.Errorf("listening on %s instead of the given address", addr)
 	}
 	go func() { _, _ = io.Copy(io.Discard, logReader) }()
 

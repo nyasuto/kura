@@ -18,7 +18,7 @@ Go(版は [go.mod](go.mod))でビルドする。Linux と macOS で動く。
 ```bash
 make build
 mkdir data
-openssl rand -hex 32 > key
+(umask 077 && openssl rand -hex 32 > key)
 ./bin/kura serve -data data -key-file key
 ```
 

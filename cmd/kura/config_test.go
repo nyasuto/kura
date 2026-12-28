@@ -61,6 +61,7 @@ func TestParseServeConfigRefuses(t *testing.T) {
 		{"stray argument", []string{"-data", data, "-key-file", key, "x"}, "unexpected argument: x", true},
 		{"address without port", []string{"-data", data, "-key-file", key, "-addr", "127.0.0.1"}, "invalid -addr", true},
 		{"address with empty port", []string{"-data", data, "-key-file", key, "-addr", "127.0.0.1:"}, "missing port", true},
+		{"address with bad port", []string{"-data", data, "-key-file", key, "-addr", ":99999"}, "invalid port", true},
 		{"no room for objects", []string{"-data", data, "-key-file", key, "-max-object", "0"}, "must be positive", true},
 		{"missing data directory", []string{"-data", missing, "-key-file", key}, "does not exist", false},
 		{"data is a file", []string{"-data", key, "-key-file", key}, "not a directory", false},
@@ -85,24 +86,34 @@ func TestParseServeConfigRefuses(t *testing.T) {
 func TestReadKey(t *testing.T) {
 	tests := []struct {
 		name, content string
-		want          string // Empty if the file is refused
+		want          string
+		wantErr       string
 	}{
-		{"line break", "secret\n", "secret"},
-		{"no line break", "secret", "secret"},
-		{"Windows line break", "secret\r\n", "secret"},
-		{"empty", "", ""},
-		{"only a line break", "\n", ""},
-		{"only spaces", "  \n", ""},
-		{"two lines", "secret\nother\n", ""},
-		{"space inside", "two words", ""},
-		{"not ASCII", "鍵", ""},
-		{"too large", strings.Repeat("x", maxKeyFile+1), ""},
+		{"line break", "secret\n", "secret", ""},
+		{"no line break", "secret", "secret", ""},
+		{"Windows line break", "secret\r\n", "secret", ""},
+		{"empty", "", "", "is empty"},
+		{"only a line break", "\n", "", "is empty"},
+		{"only spaces", "  \n", "", "is empty"},
+		{"two lines", "secret\nother\n", "", "one line of printable ASCII"},
+		{"space inside", "secret words", "", "one line of printable ASCII"},
+		{"not ASCII", "secret鍵", "", "one line of printable ASCII"},
+		{"too large", strings.Repeat("secret", maxKeyFile), "", "larger than"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := readKey(writeKey(t, tt.content))
-			if got != tt.want || (err != nil) != (tt.want == "") {
-				t.Errorf("got %q, %v, want %q", got, err, tt.want)
+			if tt.wantErr == "" {
+				if got != tt.want || err != nil {
+					t.Errorf("got %q, %v, want %q", got, err, tt.want)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("got error %v, want one with %q", err, tt.wantErr)
+			}
+			if strings.Contains(err.Error(), "secret") {
+				t.Errorf("the error reveals the key: %v", err)
 			}
 		})
 	}

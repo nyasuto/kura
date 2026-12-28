@@ -18,6 +18,9 @@ lint: ## Run the linters (golangci-lint 2.x)
 test: ## Run all tests with the race detector
 	go test -race ./...
 
-pr-ready: fmt-check lint build test ## Everything CI requires; run before a PR
+vulncheck: ## Look for known vulnerabilities
+	go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
-.PHONY: help build fmt fmt-check lint test pr-ready
+pr-ready: fmt-check lint build test ## The Quality job of CI; run before a PR
+
+.PHONY: help build fmt fmt-check lint test vulncheck pr-ready

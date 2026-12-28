@@ -34,13 +34,14 @@ Run "kura COMMAND -help" for the options of a command.
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop) // A second signal ends the process at once
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
 }
 
-// run executes the command line args and returns the exit code. The server
-// stops when ctx is done.
+// run executes the command line args and returns the exit code. Commands stop
+// when ctx is done.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		_, _ = fmt.Fprint(stderr, usageText)
@@ -51,7 +52,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "serve":
 		err = runServe(ctx, rest, stdout, stderr)
 	case "check":
-		err = runCheck(rest, stdout)
+		err = runCheck(ctx, rest, stdout)
 	case "help", "-h", "-help", "--help":
 		_, _ = fmt.Fprint(stdout, usageText)
 	default:

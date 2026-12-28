@@ -49,6 +49,8 @@ func parseServeConfig(args []string, help io.Writer) (serveConfig, error) {
 		return serveConfig{}, usageError{fmt.Errorf("invalid -addr: %w", err)}
 	} else if port == "" { // Would listen on a random port
 		return serveConfig{}, usageError{fmt.Errorf("invalid -addr %q: missing port", config.addr)}
+	} else if _, err := net.LookupPort("tcp", port); err != nil {
+		return serveConfig{}, usageError{fmt.Errorf("invalid -addr: %w", err)}
 	}
 
 	if err := checkDataDir(config.dataDir); err != nil {
