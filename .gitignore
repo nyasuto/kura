@@ -1,6 +1,7 @@
 # 実行ファイルとデータ
 /bin/
 /data/
+/key
 
 # Python
 __pycache__/
