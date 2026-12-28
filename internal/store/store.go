@@ -249,6 +249,29 @@ func (s *Store) Get(ctx context.Context, name string) (*Object, error) {
 	return &Object{Record: record, Content: content}, nil
 }
 
+// Page is a part of the list of all objects.
+type Page struct {
+	Records []Record
+	More    bool // There are objects after the last one
+	// Unreadable is the number of records that cannot be read. Their objects are
+	// missing in the list, and it is unknown where.
+	Unreadable int
+}
+
+// List returns up to limit objects whose names start with prefix and come after
+// the name after, in the order of the bytes of their names. To get all objects,
+// pass the last name of each page as after of the next one. Objects that exist all
+// the while are then listed exactly once. Others, that come or go, may be or not.
+func (s *Store) List(prefix, after string, limit int) (Page, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.failure != nil {
+		return Page{}, s.failure
+	}
+	records, more := s.index.list(prefix, after, limit)
+	return Page{Records: records, More: more, Unreadable: len(s.index.damaged)}, nil
+}
+
 // noteDamage remembers that the content with this hash is damaged. File is the one
 // that a reader has open, or nil if there was none.
 func (s *Store) noteDamage(hash Hash, file *os.File, cause error) {

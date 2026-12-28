@@ -9,7 +9,7 @@ import (
 	"github.com/nyasuto/kura/internal/store"
 )
 
-// requestError refuses a request because of its headers.
+// requestError refuses a request before the store sees it.
 type requestError struct {
 	status  int
 	message string

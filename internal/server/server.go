@@ -13,7 +13,10 @@ import (
 	"github.com/nyasuto/kura/internal/store"
 )
 
-const objectsPath = "/v1/objects/"
+const (
+	listPath    = "/v1/objects"
+	objectsPath = listPath + "/" // The name follows
+)
 
 // Config holds the settings of the server.
 type Config struct {
@@ -46,7 +49,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveObject(w, r, name)
 		return
 	}
-	http.Error(w, "no such path", http.StatusNotFound)
+	switch r.URL.Path {
+	case listPath:
+		s.serveList(w, r)
+	default:
+		s.answerError(w, r, &requestError{http.StatusNotFound, "no such path"})
+	}
 }
 
 func (s *server) authorized(r *http.Request) bool {

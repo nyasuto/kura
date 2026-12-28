@@ -195,6 +195,9 @@ func TestFailureAtEveryStep(t *testing.T) {
 					if _, err := s.Get(t.Context(), "a"); !errors.Is(err, ErrFailed) {
 						t.Errorf("the store goes on after a failed %q: %v", operation, err)
 					}
+					if _, err := s.List("", "", 1); !errors.Is(err, ErrFailed) {
+						t.Errorf("the store still lists objects after a failed %q: %v", operation, err)
+					}
 					select {
 					case <-s.Failed():
 					default:
