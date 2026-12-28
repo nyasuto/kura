@@ -20,3 +20,12 @@ func TestStopWaitsForTasks(t *testing.T) {
 		t.Errorf("%d tasks have ended", got)
 	}
 }
+
+func TestEveryStartsAtOnce(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), testTimeout)
+	defer stop()
+	every(time.Hour, func(context.Context) { stop() })(ctx)
+	if ctx.Err() != context.Canceled {
+		t.Error("nothing was done within", testTimeout)
+	}
+}
