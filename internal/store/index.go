@@ -1,12 +1,14 @@
 package store
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // index holds all records in memory. It only contains records that are durable
@@ -27,42 +29,48 @@ type index struct {
 	bytes        int64 // Sum of the sizes of all objects
 	contentBytes int64 // Like bytes, but contents that several objects share count once
 
-	// Record files that cannot be read, by path. The names in them are unknown,
-	// but each path follows from the name.
-	damaged map[string]error
+	// Record files that could not be read when the store was opened, by path. The
+	// names in them are unknown, but each path follows from the name.
+	unreadable map[string]error
+
+	// Damage that a check found since then in the files of the records above, by
+	// name. The records in memory are still good.
+	damagedRecords map[string]error
 
 	// Contents that a reader found to be damaged. They may not belong to any
 	// object any more.
 	damagedContents map[Hash]error
 }
 
-// loadIndex reads all record files.
-func loadIndex(l layout) (*index, error) {
+// loadIndex reads all record files. It calls failed for a folder that cannot be
+// listed, and leaves out its records if that returns nil.
+func loadIndex(l layout, failed func(error) error) (*index, error) {
 	var records []Record
-	damaged := make(map[string]error)
-	for _, folder := range l.folders(namesName) {
-		entries, err := os.ReadDir(folder)
-		if err != nil {
-			return nil, fmt.Errorf("failed to list records: %w", err)
-		}
-		for _, entry := range entries {
-			path := filepath.Join(folder, entry.Name())
-			record, err := readRecord(l, path)
-			if err != nil {
-				damaged[path] = err
-				continue
-			}
+	unreadable := make(map[string]error)
+	err := walkFolders(l.folders(namesName), func(path string, _ fs.DirEntry) error {
+		record, err := readRecord(l, path)
+		switch {
+		case isShortage(err):
+			return err
+		case err != nil:
+			unreadable[path] = err
+		default:
 			records = append(records, record)
 		}
+		return nil
+	}, failed)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read records: %w", err)
 	}
-	return newIndex(records, damaged), nil
+	return newIndex(records, unreadable), nil
 }
 
-func newIndex(records []Record, damaged map[string]error) *index {
+func newIndex(records []Record, unreadable map[string]error) *index {
 	idx := &index{
 		records:         make(map[string]Record, len(records)),
 		contents:        make(map[Hash]int),
-		damaged:         damaged,
+		unreadable:      unreadable,
+		damagedRecords:  make(map[string]error),
 		damagedContents: make(map[Hash]error),
 	}
 	for _, record := range records {
@@ -85,6 +93,7 @@ func (idx *index) set(record Record) {
 		idx.use(record, 1)
 	}
 	idx.records[record.Name] = record
+	delete(idx.damagedRecords, record.Name) // It has a new file
 	position, listed := slices.BinarySearch(idx.names, record.Name)
 	switch {
 	case !listed && !record.Deleted:
@@ -151,13 +160,19 @@ func readRecord(l layout, path string) (Record, error) {
 	return record, nil
 }
 
+// isShortage reports whether the process lacks something to open a file, which
+// says nothing about the file.
+func isShortage(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOMEM)
+}
+
 // find returns the latest record of the name, which may be that of a deleted
 // object. Without a record it returns one with version 0 that counts as deleted.
 func (idx *index) find(l layout, name string) (Record, error) {
 	if record, ok := idx.records[name]; ok {
 		return record, nil
 	}
-	if err, ok := idx.damaged[l.record(name)]; ok {
+	if err, ok := idx.unreadable[l.record(name)]; ok {
 		return Record{}, fmt.Errorf("%w: %w", ErrDamaged, err)
 	}
 	return Record{Name: name, Deleted: true}, nil
@@ -165,7 +180,8 @@ func (idx *index) find(l layout, name string) (Record, error) {
 
 // damage returns an error for each damaged record and object.
 func (idx *index) damage() []error {
-	return append(sortedErrors(slices.Collect(maps.Values(idx.damaged))), idx.damagedObjects()...)
+	records := slices.AppendSeq(slices.Collect(maps.Values(idx.unreadable)), maps.Values(idx.damagedRecords))
+	return append(sortedErrors(records), idx.damagedObjects()...)
 }
 
 // damagedObjects returns an error for each object with a damaged content.

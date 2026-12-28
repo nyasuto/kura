@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -32,12 +33,13 @@ func TestStatus(t *testing.T) {
 
 func TestStatusAfterCheck(t *testing.T) {
 	started := time.Date(2026, 12, 28, 1, 2, 3, 0, time.UTC)
-	got := newStatusAnswer(store.Status{Damaged: 3, LastCheck: &store.Report{
+	got, err := json.Marshal(newStatusAnswer(store.Status{Damaged: 3, LastCheck: &store.Report{
 		Started: started, Finished: started.Add(time.Second),
 		RecordProblems: 1, ContentProblems: 2, Unused: 4, UnusedBytes: 5,
-	}})
-	want := checkResult{Started: started, Finished: started.Add(time.Second), Problems: 3, Unused: 4, UnusedBytes: 5}
-	if got.Damaged != 3 || got.LastCheck == nil || *got.LastCheck != want {
-		t.Errorf("got %+v with %+v", got, got.LastCheck)
+	}}))
+	want := `{"objects":0,"bytes":0,"deleted":0,"contents":0,"content_bytes":0,"damaged":3,"last_check":` +
+		`{"started":"2026-12-28T01:02:03Z","finished":"2026-12-28T01:02:04Z","problems":3,"unused":4,"unused_bytes":5}}`
+	if err != nil || string(got) != want {
+		t.Errorf("got %s, %v, want %s", got, err, want)
 	}
 }

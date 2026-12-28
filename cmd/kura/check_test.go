@@ -1,16 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
-	"io/fs"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nyasuto/kura/internal/store"
 )
@@ -22,7 +22,7 @@ func TestCheckTellsAboutDamage(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"a", "b"} {
-		if _, _, err := objects.Put(store.PutRequest{Name: name, Body: strings.NewReader(name)}); err != nil {
+		if _, _, err := objects.Put(store.PutRequest{Name: name, Body: strings.NewReader("a")}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -38,57 +38,80 @@ func TestCheckTellsAboutDamage(t *testing.T) {
 	if err := objects.Close(); err != nil {
 		t.Fatal(err)
 	}
-	expect("healthy", exitOK, 0, "checked 2 records and 2 contents (2 bytes): 0 problems")
+	expect("healthy", exitOK, 0, "checked 2 records and 1 contents (1 bytes): 0 problems")
 
-	err = filepath.WalkDir(filepath.Join(data, "blobs"), func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		return os.WriteFile(path, []byte("x"), 0o600)
-	})
-	if err != nil {
+	if err := os.WriteFile(onlyBlob(t, data), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	expect("damaged", exitFailure, 2, "found 2 problems")
 }
 
-func TestCheckRegularly(t *testing.T) {
-	objects, err := store.Open(t.TempDir())
+func TestServeChecksRegularly(t *testing.T) {
+	data := t.TempDir()
+	objects, err := store.Open(data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = objects.Close() }()
+	if _, _, err := objects.Put(store.PutRequest{Name: "a", Body: strings.NewReader("x")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(onlyBlob(t, data), []byte("y"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	ctx, stop := context.WithTimeout(t.Context(), testTimeout)
 	defer stop()
-	lines := make(chan string)
-	ended := make(chan struct{})
+	logReader, logWriter := io.Pipe()
+	exit := make(chan int, 1)
 	go func() {
-		defer close(ended)
-		checkRegularly(ctx, objects, time.Millisecond, log.New(writerFunc(func(p []byte) (int, error) {
-			select {
-			case lines <- string(p):
-			case <-ctx.Done():
-			}
-			return len(p), nil
-		}), "", 0))
+		exit <- run(ctx, []string{
+			"serve", "-data", data, "-key-file", writeKey(t, "secret"), "-addr", "127.0.0.1:0", "-check-interval", "10ms",
+		}, io.Discard, logWriter)
+		_ = logWriter.Close()
 	}()
-	for range 3 {
-		select {
-		case line := <-lines:
-			if !strings.Contains(line, "0 problems") {
-				t.Errorf("logged %q", line)
-			}
-		case <-ctx.Done():
-			t.Fatal("there was no check")
+	problems, summaries := 0, 0
+	for lines := bufio.NewScanner(logReader); lines.Scan(); {
+		if strings.Contains(lines.Text(), `check: object "a": `) {
+			problems++
+		}
+		if strings.Contains(lines.Text(), ": 1 problems; ") {
+			summaries++
+		}
+		if summaries == 3 {
+			stop()
 		}
 	}
+	if problems < 3 || summaries < 3 {
+		t.Errorf("the log has %d problems and %d summaries", problems, summaries)
+	}
+	waitForExit(t, exit, exitOK)
+}
+
+func TestFailedCheckIsLogged(t *testing.T) {
+	check := func(context.Context, func(string)) (store.Report, error) { return store.Report{}, errors.New("reason") }
+	var logged bytes.Buffer
+	logCheck(t.Context(), check, log.New(&logged, "", 0))
+	if logged.String() != "failed to check the store: reason\n" {
+		t.Errorf("logged %q", &logged)
+	}
+	logged.Reset()
+	ctx, stop := context.WithCancel(t.Context())
 	stop()
-	<-ended
-	if !errors.Is(ctx.Err(), context.Canceled) {
-		t.Error("the checks did not end")
+	logCheck(ctx, check, log.New(&logged, "", 0))
+	if logged.Len() > 0 {
+		t.Errorf("logged %q while shutting down", &logged)
 	}
 }
 
-type writerFunc func([]byte) (int, error)
-
-func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+// onlyBlob returns the path of the only content in the data directory.
+func onlyBlob(t *testing.T, data string) string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(data, "blobs", "*", "*"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("got %q, %v", paths, err)
+	}
+	return paths[0]
+}

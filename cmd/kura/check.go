@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"time"
 
 	"github.com/nyasuto/kura/internal/store"
 )
@@ -33,25 +32,17 @@ func summarize(report store.Report) string {
 		report.Records, report.Contents, report.ContentBytes, report.Problems(), report.Unused, report.UnusedBytes)
 }
 
-// checkRegularly checks an open store now and then at every interval until ctx is
-// done.
-func checkRegularly(ctx context.Context, objects *store.Store, interval time.Duration, logger *log.Logger) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		report, err := objects.Check(ctx, func(problem string) { logger.Printf("check: %s", problem) })
-		switch {
-		case ctx.Err() != nil:
-			return
-		case err != nil:
-			logger.Printf("failed to check the store: %v", err)
-		default:
-			logger.Print(summarize(report))
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
+// checkFunc is Store.Check.
+type checkFunc func(context.Context, func(problem string)) (store.Report, error)
+
+// logCheck checks an open store and logs the result.
+func logCheck(ctx context.Context, check checkFunc, logger *log.Logger) {
+	report, err := check(ctx, func(problem string) { logger.Printf("check: %s", problem) })
+	switch {
+	case ctx.Err() != nil: // Shutting down
+	case err != nil:
+		logger.Printf("failed to check the store: %v", err)
+	default:
+		logger.Print(summarize(report))
 	}
 }

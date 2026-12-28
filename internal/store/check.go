@@ -8,10 +8,8 @@ import (
 	"io/fs"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -23,8 +21,8 @@ type Report struct {
 	Contents     int   // Number of contents that belong to objects
 	ContentBytes int64 // Their size
 
-	RecordProblems  int // Damaged, missing and unknown records
-	ContentProblems int // Objects with a damaged or missing content, and unknown files
+	RecordProblems  int // Damaged, missing and unknown records, and their folders
+	ContentProblems int // Objects with a damaged or missing content, unknown files, and folders
 
 	// Contents that belong to no object. That is no problem: they stay behind when
 	// an object is replaced or deleted, or when a change is interrupted.
@@ -54,17 +52,19 @@ func CheckDir(ctx context.Context, dir string, problem func(string)) (Report, er
 	if isNew { // Maybe a disk that is not mounted
 		return Report{}, fmt.Errorf("there is no store in %s", dir)
 	}
-	lock, err := lockFile(l.lock())
+	lock, err := lockFileToRead(l.lock())
+	switch {
+	case errors.Is(err, fs.ErrNotExist): // A copy. A process that uses it would have created the file
+	case err != nil:
+		return Report{}, err
+	default:
+		defer func() { _ = lock.Close() }()
+	}
+	index, err := loadIndex(l, func(error) error { return nil }) // Check tells about them
 	if err != nil {
 		return Report{}, err
 	}
-	defer func() { _ = lock.Close() }()
-	index, err := loadIndex(l)
-	if err != nil {
-		return Report{}, err
-	}
-	s := &Store{layout: l, disk: osDisk{}, lock: lock, index: index, failed: make(chan struct{})}
-	return s.Check(ctx, problem)
+	return newStore(l, osDisk{}, index).Check(ctx, problem)
 }
 
 // Check looks at every record and every content, and compares the records with
@@ -74,104 +74,154 @@ func CheckDir(ctx context.Context, dir string, problem func(string)) (Report, er
 //
 // An error means that the check could not be completed.
 func (s *Store) Check(ctx context.Context, problem func(string)) (Report, error) {
-	report := Report{Started: time.Now().UTC()}
+	c := checker{store: s, report: Report{Started: time.Now().UTC()}, problem: problem}
 	s.mu.RLock()
 	records := slices.Collect(maps.Values(s.index.records))
+	unreadable := slices.Collect(maps.Keys(s.index.unreadable))
 	s.mu.RUnlock()
 
-	if err := s.checkRecords(ctx, records, &report, problem); err != nil {
+	if err := c.checkRecords(ctx, records, unreadable); err != nil {
 		return Report{}, err
 	}
-	if err := s.checkContents(ctx, records, &report, problem); err != nil {
+	if err := c.checkContents(ctx, records); err != nil {
 		return Report{}, err
 	}
-	if err := s.checkBlobFiles(ctx, &report, problem); err != nil {
+	if err := c.checkBlobFiles(ctx); err != nil {
 		return Report{}, err
 	}
 
-	report.Finished = time.Now().UTC()
+	c.report.Finished = time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lastCheck = &report
-	return report, nil
+	s.lastCheck = &c.report
+	return c.report, nil
 }
 
-func (s *Store) checkRecords(ctx context.Context, records []Record, report *Report, problem func(string)) error {
-	check := func(path string) error {
-		report.Records++
-		if err := s.checkRecord(path); isShortage(err) {
-			return err
-		} else if err != nil {
-			report.RecordProblems++
-			problem(oneLine(err))
-		}
-		return ctx.Err()
-	}
-	known := make(map[string]bool, len(records))
-	for _, record := range records {
-		path := s.layout.record(record.Name)
-		known[path] = true
-		if err := check(path); err != nil {
-			return err
-		}
-	}
-	// The rest was damaged when the store was opened, or is new
-	return walkFolders(s.layout.folders(namesName), func(path string, _ fs.DirEntry) error {
-		if known[path] {
-			return nil
-		}
-		return check(path)
-	})
+// checker is a check that is under way. Its methods return an error if it cannot
+// go on.
+type checker struct {
+	store   *Store
+	report  Report
+	problem func(string)
 }
 
-// checkRecord compares a record file with the record in memory.
-func (s *Store) checkRecord(path string) error {
-	compare := func() error {
-		record, err := readRecord(s.layout, path)
-		if err != nil {
+// found counts a problem and tells about it, unless the error means that the
+// check cannot go on.
+func (c *checker) found(count *int, err error) error {
+	if isShortage(err) {
+		return err
+	}
+	*count++
+	c.problem(strings.ReplaceAll(err.Error(), "\n", " "))
+	return nil
+}
+
+func (c *checker) checkRecords(ctx context.Context, records []Record, unreadable []string) error {
+	seen := make(map[string]bool, len(records)+len(unreadable))
+	check := func(path, name string) error {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		if s.index.records[record.Name] != record {
-			return fmt.Errorf("record of %q is not the one that was written last: %s", record.Name, path)
+		seen[path] = true
+		c.report.Records++
+		if err := c.store.checkRecord(path, name); err != nil {
+			return c.found(&c.report.RecordProblems, err)
 		}
 		return nil
 	}
-	if compare() == nil {
+	for _, record := range records {
+		if err := check(c.store.layout.record(record.Name), record.Name); err != nil {
+			return err
+		}
+	}
+	for _, path := range unreadable {
+		if err := check(path, ""); err != nil {
+			return err
+		}
+	}
+	return walkFolders(c.store.layout.folders(namesName), func(path string, _ fs.DirEntry) error {
+		if seen[path] {
+			return nil
+		}
+		return check(path, "") // New since the check began, or put there by someone else
+	}, func(err error) error { return c.found(&c.report.RecordProblems, err) })
+}
+
+// checkRecord compares a record file with the record in memory. The name is empty
+// if it is unknown.
+func (s *Store) checkRecord(path, name string) error {
+	if s.compareRecord(path) == nil && !s.isRecordDamaged(name) {
 		return nil
 	}
 	// It may just have been changing
 	s.commit.Lock()
 	defer s.commit.Unlock()
-	return compare()
+	err := s.compareRecord(path)
+	if name == "" || isShortage(err) {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil { // Someone may have repaired the file by hand
+		delete(s.index.damagedRecords, name)
+		return nil
+	}
+	err = fmt.Errorf("object %q: %w", name, err)
+	s.index.damagedRecords[name] = err
+	return err
 }
 
-func (s *Store) checkContents(ctx context.Context, records []Record, report *Report, problem func(string)) error {
+func (s *Store) compareRecord(path string) error {
+	record, err := readRecord(s.layout, path)
+	if err != nil {
+		return err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	switch current, ok := s.index.records[record.Name]; {
+	case !ok:
+		return fmt.Errorf("record of %q was not there when the store was opened, or damaged: %s", record.Name, path)
+	case current != record:
+		return fmt.Errorf("record of %q is not the one that was written last: %s", record.Name, path)
+	}
+	return nil
+}
+
+func (s *Store) isRecordDamaged(name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.index.damagedRecords[name] != nil
+}
+
+func (c *checker) checkContents(ctx context.Context, records []Record) error {
 	checked := make(map[Hash]bool)
 	for _, record := range records {
 		if record.Deleted || checked[record.Hash] {
 			continue
 		}
 		checked[record.Hash] = true
-		report.Contents++
-		report.ContentBytes += record.Size
-		switch err := s.checkContent(ctx, record); {
-		case errors.Is(err, ErrDamaged): // Noted, and reported below with all objects that use it
-		case ctx.Err() != nil || isShortage(err):
+		c.report.Contents++
+		c.report.ContentBytes += record.Size
+
+		err := c.store.checkContent(ctx, record)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil || errors.Is(err, ErrDamaged) { // Damage is noted, see below
+			continue
+		}
+		if err := c.found(&c.report.ContentProblems, fmt.Errorf("object %q: %w", record.Name, err)); err != nil {
 			return err
-		case err != nil:
-			report.ContentProblems++
-			problem(oneLine(fmt.Errorf("object %q: %w", record.Name, err)))
 		}
 	}
 
-	s.mu.RLock()
-	damaged := s.index.damagedObjects()
-	s.mu.RUnlock()
+	c.store.mu.RLock()
+	damaged := c.store.index.damagedObjects()
+	c.store.mu.RUnlock()
 	for _, err := range damaged {
-		report.ContentProblems++
-		problem(oneLine(err))
+		if err := c.found(&c.report.ContentProblems, err); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -186,56 +236,50 @@ func (s *Store) checkContent(ctx context.Context, record Record) error {
 	if _, err := io.Copy(io.Discard, content); err != nil {
 		return err
 	}
-	s.forgetDamage(record.Hash) // Someone may have repaired the file by hand
+	s.noteRepair(record.Hash, content.file)
 	return nil
 }
 
-// isShortage reports whether the process lacks something to open a file, which
-// says nothing about the file.
-func isShortage(err error) bool {
-	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOMEM)
+// noteRepair forgets damage that someone may have repaired by hand. File is the
+// one that was just found to be good.
+func (s *Store) noteRepair(hash Hash, file *os.File) {
+	s.mu.RLock()
+	noted := s.index.damagedContents[hash] != nil
+	s.mu.RUnlock()
+	if !noted {
+		return
+	}
+	s.commit.Lock()
+	defer s.commit.Unlock()
+	if current, err := os.Stat(s.layout.blob(hash)); err == nil && isSameFile(file, current) {
+		s.forgetDamage(hash)
+	}
 }
 
 // checkBlobFiles looks for files that belong to no object.
-func (s *Store) checkBlobFiles(ctx context.Context, report *Report, problem func(string)) error {
+func (c *checker) checkBlobFiles(ctx context.Context) error {
+	s := c.store
 	return walkFolders(s.layout.folders(blobsName), func(path string, entry fs.DirEntry) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		hash, err := ParseHash(entry.Name())
 		if err != nil || s.layout.blob(hash) != path {
-			report.ContentProblems++
-			problem(oneLine(fmt.Errorf("unknown file %s", path)))
-			return ctx.Err()
+			return c.found(&c.report.ContentProblems, fmt.Errorf("unknown file %s", path))
 		}
 		s.mu.RLock()
 		used := s.index.contents[hash] > 0
 		s.mu.RUnlock()
 		if used {
-			return ctx.Err()
+			return nil
 		}
 		if info, err := entry.Info(); err == nil { // Otherwise it is gone by now
-			report.Unused++
-			report.UnusedBytes += info.Size()
+			c.report.Unused++
+			c.report.UnusedBytes += info.Size()
 		}
-		return ctx.Err()
-	})
+		return nil
+	}, func(err error) error { return c.found(&c.report.ContentProblems, err) })
 }
-
-// walkFolders calls visit for each entry in the folders until it returns an error.
-func walkFolders(folders []string, visit func(path string, entry fs.DirEntry) error) error {
-	for _, folder := range folders {
-		entries, err := os.ReadDir(folder)
-		if err != nil {
-			return fmt.Errorf("failed to list folder: %w", err)
-		}
-		for _, entry := range entries {
-			if err := visit(filepath.Join(folder, entry.Name()), entry); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func oneLine(err error) string { return strings.ReplaceAll(err.Error(), "\n", " ") }
 
 // Status is an overview of the store.
 type Status struct {

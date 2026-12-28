@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -121,11 +122,18 @@ func open(dir string, d disk) (s *Store, err error) {
 	if err := l.syncFolders(d); err != nil {
 		return nil, err
 	}
-	index, err := loadIndex(l)
+	// Without a folder, the store would take the objects in it for new names
+	index, err := loadIndex(l, func(err error) error { return err })
 	if err != nil {
 		return nil, err
 	}
-	return &Store{layout: l, disk: d, lock: lock, index: index, isNew: isNew, failed: make(chan struct{})}, nil
+	s = newStore(l, d, index)
+	s.lock, s.isNew = lock, isNew
+	return s, nil
+}
+
+func newStore(l layout, d disk, index *index) *Store {
+	return &Store{layout: l, disk: d, index: index, failed: make(chan struct{})}
 }
 
 // Close releases the data directory. No other method may be running or called
@@ -147,7 +155,9 @@ func (s *Store) Failed() <-chan struct{} { return s.failed }
 // Damage returns an error for everything that is known to be damaged, or nil. That
 // is
 //   - the records that could not be read when the store was opened, whose objects
-//     can be neither read nor changed, and
+//     can be neither read nor changed,
+//   - the records whose files a check found to be damaged since then. Their objects
+//     can still be used, and storing them again repairs the files, and
 //   - the objects whose content a reader found to be damaged. Storing the same
 //     content again, under any name, repairs them.
 func (s *Store) Damage() error {
@@ -275,7 +285,7 @@ func (s *Store) List(prefix, after string, limit int) (Page, error) {
 		return Page{}, s.failure
 	}
 	records, more := s.index.list(prefix, after, limit)
-	return Page{Records: records, More: more, Unreadable: len(s.index.damaged)}, nil
+	return Page{Records: records, More: more, Unreadable: len(s.index.unreadable)}, nil
 }
 
 // noteDamage remembers that the content with this hash is damaged. File is the one
@@ -285,17 +295,20 @@ func (s *Store) noteDamage(hash Hash, file *os.File, cause error) {
 	// about to be
 	s.commit.Lock()
 	defer s.commit.Unlock()
-	if current, err := os.Stat(s.layout.blob(hash)); err == nil {
-		if file == nil {
-			return
-		}
-		if opened, err := file.Stat(); err != nil || !os.SameFile(opened, current) {
-			return
-		}
+	if current, err := os.Stat(s.layout.blob(hash)); err == nil && !isSameFile(file, current) {
+		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.index.damagedContents[hash] = cause
+}
+
+func isSameFile(file *os.File, info fs.FileInfo) bool {
+	if file == nil {
+		return false
+	}
+	opened, err := file.Stat()
+	return err == nil && os.SameFile(opened, info)
 }
 
 func (s *Store) forgetDamage(hash Hash) {

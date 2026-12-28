@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 )
 
@@ -87,6 +88,43 @@ func snapshot(t *testing.T, dir string) map[string]string {
 	return files
 }
 
+func TestCheckOfCopyWithoutLock(t *testing.T) {
+	s, dir := openTemp(t)
+	mustPut(t, s, "a", "x")
+	_ = s.Close()
+	for _, change := range []func(string) error{
+		func(path string) error { return os.Chmod(path, 0o400) },
+		os.Remove,
+	} {
+		if err := change(s.layout.lock()); err != nil {
+			t.Fatal(err)
+		}
+		before := snapshot(t, dir)
+		if report, problems := check(t, inDir(dir)); report.Contents != 1 || problems != "" {
+			t.Errorf("got %+v with problems %q", report, problems)
+		}
+		if after := snapshot(t, dir); !maps.Equal(before, after) {
+			t.Errorf("the check changed %v to %v", before, after)
+		}
+	}
+}
+
+func TestStoreCannotBeOpenedDuringCheck(t *testing.T) {
+	s, dir := openTemp(t)
+	damageBlob(t, s, mustPut(t, s, "a", "x").Hash, damages["first byte"])
+	_ = s.Close()
+	calls := 0
+	_, err := CheckDir(t.Context(), dir, func(string) {
+		calls++
+		if _, err := open(dir, unsyncedDisk{}); !errors.Is(err, ErrInUse) {
+			t.Errorf("open returns %v", err)
+		}
+	})
+	if err != nil || calls != 1 {
+		t.Errorf("%d problems, %v", calls, err)
+	}
+}
+
 func TestCheckRefusesDirectoriesWithoutStore(t *testing.T) {
 	empty := t.TempDir()
 	for _, dir := range []string{empty, filepath.Join(empty, "missing")} {
@@ -116,7 +154,7 @@ func TestCheckFindsEveryChange(t *testing.T) {
 	changes := []change{
 		{"no content", blob, nil, `object "a": `, true},
 		{"cut content", blob, func([]byte) []byte { return nil }, `object "a": `, true},
-		{"no record", record, nil, "failed to read record", false},
+		{"no record", record, nil, `object "a": failed to read record`, false},
 		{"cut record", record, func([]byte) []byte { return nil }, "damaged record", true},
 	}
 	for i := range content {
@@ -207,6 +245,138 @@ func TestCheckFindsOldRecords(t *testing.T) {
 	}
 	if _, problems := check(t, s.Check); !strings.Contains(problems, `record of "a" is not the one that was written last`) {
 		t.Errorf("got problems %q", problems)
+	}
+}
+
+func TestDamagedRecordsAreRemembered(t *testing.T) {
+	s, dir := openTemp(t)
+	expect := func(s *Store, when string, problems, damaged int) {
+		t.Helper()
+		report, list := check(t, s.Check)
+		status, err := s.Status()
+		if err != nil || report.RecordProblems != problems || report.Problems() != problems || status.Damaged != damaged {
+			t.Errorf("%s: %d damaged, %v, problems %q", when, status.Damaged, err, list)
+		}
+	}
+	damage := func(name string) (repair func()) {
+		t.Helper()
+		path := s.layout.record(name)
+		data, err := os.ReadFile(path)
+		if err == nil {
+			err = os.WriteFile(path, nil, 0o600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return func() {
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mustPut(t, s, "a", "x")
+	mustPut(t, s, "b", "x")
+	repair := damage("a")
+	damage("b")
+	expect(s, "damaged", 2, 2)
+	if page, err := s.List("", "", 10); err != nil || len(page.Records) != 2 || page.Unreadable != 0 {
+		t.Errorf("the objects are gone, although their records are in memory: %+v, %v", page, err)
+	}
+	repair()
+	expect(s, "repaired by hand", 1, 1)
+	mustPut(t, s, "b", "y")
+	expect(s, "stored again", 0, 0)
+
+	repair = damage("a")
+	_ = s.Close()
+	s = mustReopen(t, dir)
+	expect(s, "reopened", 1, 1)
+	repair()
+	expect(s, "repaired too late", 1, 1) // The store does not know the object
+	if err := os.Remove(s.layout.record("a")); err != nil {
+		t.Fatal(err)
+	}
+	expect(s, "removed", 1, 1)
+}
+
+func TestCheckGoesOnWithoutFolders(t *testing.T) {
+	for _, parent := range []string{namesName, blobsName} {
+		s, dir := openTemp(t)
+		// Damage at both ends of the order in which a check looks at files
+		damaged := mustPut(t, s, "a", "x")
+		damageBlob(t, s, damaged.Hash, damages["first byte"])
+		missing := filepath.Join(dir, parent, "00")
+		if err := os.Remove(missing); err != nil {
+			t.Fatal(err)
+		}
+		expect := func(when string, run checkFunc) {
+			t.Helper()
+			report, problems := check(t, run)
+			if report.Problems() != 2 || !strings.Contains(problems, "failed to list folder: open "+missing) || !strings.Contains(problems, `object "a"`) {
+				t.Errorf("%s, %s: got problems %q", parent, when, problems)
+			}
+		}
+		expect("running", s.Check)
+		_ = s.Close()
+		expect("stopped", inDir(dir))
+		if _, err := Open(dir); err == nil {
+			t.Errorf("a store without %s can be opened", missing)
+		}
+	}
+}
+
+func TestShortageOfFilesIsNoDamage(t *testing.T) {
+	s, dir := openTemp(t)
+	records := []Record{mustPut(t, s, "a", "x")}
+	c := checker{store: s, problem: func(problem string) { t.Error(problem) }}
+	steps := map[string]func() error{
+		"records":  func() error { return c.checkRecords(t.Context(), records, nil) },
+		"contents": func() error { return c.checkContents(t.Context(), records) },
+		"blobs":    func() error { return c.checkBlobFiles(t.Context()) },
+		"load":     func() error { _, err := loadIndex(layout{dir}, func(err error) error { return err }); return err },
+	}
+
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	none := limit
+	none.Cur = 0
+	for name, step := range steps {
+		// No other test runs now, because this one is not parallel
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &none); err != nil {
+			t.Fatal(err)
+		}
+		err := step()
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(err, syscall.EMFILE) {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+	if err := s.Damage(); err != nil {
+		t.Errorf("damage: %v", err)
+	}
+}
+
+func TestRepairOfReplacedFileIsNotNoted(t *testing.T) {
+	s, _ := openTemp(t)
+	record := mustPut(t, s, "a", "x")
+	object, err := s.Get(t.Context(), "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = object.Content.Close() }()
+	if err := os.Remove(s.layout.blob(record.Hash)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := read(s, "a"); !errors.Is(err, ErrDamaged) {
+		t.Fatalf("got %v", err)
+	}
+	s.noteRepair(record.Hash, object.Content.file) // The file that is gone is good
+	if s.Damage() == nil {
+		t.Error("the damage is forgotten")
 	}
 }
 
